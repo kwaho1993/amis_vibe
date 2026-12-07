@@ -14,11 +14,12 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
 
 ## 1. 3대 필수 안전장치 (위반 금지)
 
-1. **환자정보(PHI)·검사결과 원문 보호 (`--redact` 기본 ON)**
-   - CLI 탐색(`tree`, `find`, `read`, `table-read`, `table-observe`, `popups`)은 기본적으로 값(`value`, 셀 내용, Edit 입력값)을 `[REDACTED len=N shape=...]`로 마스킹합니다. **에이전트 탐색 시 `--raw`를 쓰지 마세요.**
-   - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 원문(등록번호·환자명·주민번호·검사결과)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
+1. **환자정보(PHI)·검사결과 원문 보호 (`--redact` 기본 ON & 안전 표 조회)**
+   - CLI 탐색(`tree`, `find`, `read`, 전체 `table-read`, `table-observe`, `popups`)은 기본적으로 값(`value`, 셀 내용, Edit 입력값)을 `[REDACTED len=N shape=...]`로 마스킹합니다. **임의로 `--raw`를 쓰지 마세요.**
+   - **마스킹 우회·개별 셀 UIA 우회 금지**: `find`의 `starts_with` 등으로 마스킹된 값을 한 글자씩 추측해 반복 조회하거나, AMIS 표 셀을 일반 UIA로 개별 탐색하지 마세요. 비-PHI 열(검사코드·플래그·상태 등)이 필요할 때는 아래 **`table-query` / `table-read --unredact-columns`** 1회 호출을 사용합니다.
+   - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 환자 식별 원문(등록번호·환자명·주민번호·생년월일·연락처·주소)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
 2. **상태 변경 전 사용자 확인 & 대화 중 허용 범위 확장**
-   - **읽기 전용 명령**(`status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-observe`, `popups`, `interact`, `inbox`)은 승인 없이 실행할 수 있습니다.
+   - **읽기 전용 명령**(`status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-query`, `table-observe`, `popups`, `interact`, `inbox`)은 승인 없이 실행할 수 있습니다.
    - **상태 변경 명령**(`open-window`, `click`, `input`, `dropdown`, `popup-check`, `popup-row`, `table-click-row`)을 에이전트가 직접 실행하기 전에는 반드시 **대상 화면·컨트롤 경로·수행 동작**을 요약해 사용자 승인을 받으세요. AMIS 관련 승인/후보 선택/모호한 요청 구체화는 일반 채팅보다 **플로팅 툴바(`amis_rpa.py interact`)를 우선** 사용합니다(단, `desktop_is_default: false`이거나 툴바 실행이 불가능하면 채팅으로 질문).
    - **허용 범위 확장**: 대화 중 사용자가 명시적으로 허용 범위를 넓힌 경우(예: *"이 화면 조회 버튼 클릭까지는 확인 없이 진행해도 돼"*, *"방금 만든 조회 레시피는 자동 실행 허용"*), 해당 대화에서 합의된 대상·동작 범위에 한해 추가 확인 없이 실행하고, 범위 밖의 입력·저장·전송 동작은 다시 확인을 받으세요.
 3. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
@@ -65,7 +66,11 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
   - **상주 툴바 제어**: `python "<skill_dir>/scripts/amis_rpa.py" bridge start|status|stop`, `stop`(긴급중지) 지원. `AmisSession` 실행 중 툴바 `긴급중지`를 누르면 `EmergencyStoppedError`로 즉시 중단됩니다.
 - **안정적 경로 설계 원칙**:
   - AMIS는 `AutomationId`/`RuntimeId`가 재시작마다 바뀌고, 작업 창 열림 순서에 따라 루트 직계 인덱스도 바뀝니다. 항상 `[화면코드]`(`screen_code`)를 기준으로 잡고, 중간에 `Pane / aPanelControl{N}` 또는 `Custom / 데이터 패널` 이름 앵커를 끼워 탐색 사슬(`steps`)을 만드세요.
-  - 표는 `TableControl`까지 UIA로 찾은 뒤 `table-read`(MSAA 행 단위 고속 읽기)를 사용하세요. 화면 밖 행·열까지 모두 읽고 절대 MSAA 순번(`ordinal`)을 함께 반환합니다.
+  - **표 조회/필터링은 항상 1회 `table-query` (또는 `table-read` → `Table`/DataFrame)**: 사용자가 표의 특정 조건/열 값을 물으면(예: *"D열이 Y인 검사코드 알려줘"*), `table-query` 한 번으로 전체 표를 MSAA 고속 읽기(`table-read`)한 뒤 메모리에서 즉시 필터링하세요. 비-PHI 열(`D`, `검사코드` 등)은 자동 해제되고, PHI 열(`환자명`, `등록번호`, `주민번호` 등)과 주민번호 패턴은 네이티브/Python 가드가 자동 차단합니다.
+    ```bash
+    python "<skill_dir>/scripts/amis_rpa.py" table-query --screen-code VSPSSLR200S --where "D=Y" --select "검사코드,D"
+    ```
+    (화면 내 표가 여러 개면 `ambiguous_target`으로 중단되므로 `--locator <화면> <표이름>` 또는 `--selector-json`으로 특정 표를 지정하세요. Python 코드에서는 `table.query(where=..., select=...)` / `table.to_dataframe()`을 사용합니다.)
   - 드롭다운·소유 WinForms 팝업은 [popups-and-dropdowns.md](./references/popups-and-dropdowns.md)의 3패턴 규칙을 따르세요(소유 팝업 조작 시 부모 화면으로 포커스 이동 금지).
 
 ### Step 4: Python 앱/스크립트 작성 또는 실행

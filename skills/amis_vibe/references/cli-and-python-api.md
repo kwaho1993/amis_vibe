@@ -43,13 +43,15 @@
 | `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..5000) | 중첩 트리 + `visited`, `truncated` |
 | `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` |
 | `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
-| `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows` | `columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` |
+| `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows`, `columns`, `unredact_columns` | `columns`, `all_columns`, `unredacted_columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` (PHI 열·주민번호 패턴은 `unredact_columns`에서도 자동 차단) |
 | `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
 | `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` | `open`, `hwnd`, `confirm_button`, `tree` |
 | `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds` (`items` 배열) |
 | `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
 | `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
 | `record-stream` | `--mode block\|passthrough`, `--capture-keys`, `--ignore-hwnd <N>` | 미들웨어 툴바용 JSONL 연속 클릭·마스킹 키 스트림 (`stdin`으로 `set_mode`/`set_ignore_hwnd`/`stop`) |
+
+- `table-read` CLI 옵션: `--columns "검사코드,D"` (출력 열 투영), `--unredact-columns "검사코드,D"` (명시한 비-PHI 열만 마스킹 해제; `환자명`/`등록번호`/`주민번호` 등 PHI 열 및 `XXXXXX-XXXXXXX` 패턴은 유지)
 
 ### 상태 변경 명령 (에이전트 실행 시 사용자 확인 필요, `AMessageBox` 감지 시 즉시 중단)
 | 명령 | 주요 파라미터 | 설명 |
@@ -87,10 +89,12 @@
 - `AmisSession.interact(mode, question="", *, options=..., allow_pick_fallback=True, default_record_mode="block", capture_keys=True)`:
   - `mode`: `"choice"` (선택/동작승인 + 색상 하이라이트), `"pick"` (요소 찍기), `"sequence"` (다중/통과 녹화)
   - 반환값: `{"ok": true, "cancelled": false, "answer_type": "choice"|"pick"|"sequence", "selected": {...}|null, "items": [{"ref": "요소1", "color": "red", "kind": "click", "selector": {...}, ...}, {"kind": "key", "text_masked": "[REDACTED len=8 shape=dddddddd]", "param_name": "환자번호", "special_keys": ["Enter"]}], "note": "요소1의 값과..."}`
-- CLI 미들웨어 명령:
+- CLI 미들웨어 & 안전 표 조회 명령:
+  - `python amis_rpa.py table-query (--screen-code CODE | --locator SCREEN NAME | --selector-file PATH) --where "D=Y" --select "검사코드,D" [--limit N] [--format json|csv|markdown]` (표 1회 읽기 + 비-PHI 열 자동 해제 + PHI 열 차단 + 메모리 필터)
   - `python amis_rpa.py bridge start|status|stop` (`--no-ui`로 헤드리스 테스트 가능)
   - `python amis_rpa.py interact (--input-file req.json | --mode sequence --question "...")`
   - `python amis_rpa.py inbox list|pop|clear` (사용자가 툴바에서 선제 캡처해 대기열에 저장한 `요소1..N + note` 조회)
   - `python amis_rpa.py stop` (긴급중지 트리거)
-- `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
+- `Table.query(where=..., select=..., limit=0)`, `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
+- `table_query(...)` / `AmisSession.table_query(...)` (단일 호출 필터 결과 반환)
 - `RecipeStore()` (`~/.amis_rpa/local/` 관리)

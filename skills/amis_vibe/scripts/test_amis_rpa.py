@@ -49,13 +49,37 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                 }, "warnings": []})
         elif cmd == "table-read":
             redact = params.get("redact", True)
-            cell_val = "[REDACTED len=4 shape=ascii]" if redact else "REAL"
-            reply({"id": rid, "ok": True, "command": cmd, "redacted": redact, "data": {
-                "columns": ["코드", "결과"],
-                "row_count": 1,
-                "truncated": False,
-                "rows": [{"ordinal": 2, "cells": [cell_val, cell_val]}],
-            }, "warnings": []})
+            sel = params.get("selector", {})
+            if sel.get("screen_code") == "VQUERY01S":
+                all_cols = ["등록번호", "환자명", "검사코드", "D"]
+                raw_rows = [
+                    (0, ["12345678", "홍길동", "AC0089", "Y"]),
+                    (1, ["23456789", "김철수", "AC0090", "N"]),
+                    (2, ["34567890", "이영희", "AC0093", "Y"]),
+                ]
+                req_cols = list(params.get("columns") or all_cols)
+                unred = set(params.get("unredact_columns") or [])
+                phi = {"등록번호", "환자명"}
+                warnings = [f"PHI blocked: {c}" for c in unred if c in phi]
+                col_indices = [all_cols.index(c) for c in req_cols if c in all_cols]
+                emit_cols = [all_cols[i] for i in col_indices]
+                unred_cols = [c for c in emit_cols if (not redact) or (c in unred and c not in phi)]
+                out_rows = []
+                for ord_v, vals in raw_rows:
+                    cells = [vals[i] if ((not redact) or (all_cols[i] in unred and all_cols[i] not in phi)) else f"[REDACTED len={len(vals[i])}]" for i in col_indices]
+                    out_rows.append({"ordinal": ord_v, "cells": cells})
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": len(unred_cols) < len(emit_cols), "data": {
+                    "columns": emit_cols, "all_columns": all_cols, "unredacted_columns": unred_cols,
+                    "row_count": len(raw_rows), "truncated": False, "rows": out_rows,
+                }, "warnings": warnings})
+            else:
+                cell_val = "[REDACTED len=4 shape=ascii]" if redact else "REAL"
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": redact, "data": {
+                    "columns": ["코드", "결과"],
+                    "row_count": 1,
+                    "truncated": False,
+                    "rows": [{"ordinal": 2, "cells": [cell_val, cell_val]}],
+                }, "warnings": []})
         elif cmd == "click":
             reply({"id": rid, "ok": False, "command": cmd, "error": {
                 "code": "unexpected_message_box", "message": "AMessageBox open"
@@ -124,7 +148,26 @@ else:
         idx = sys.argv.index("--json")
         params = json.loads(sys.argv[idx + 1])
         redact = params.get("redact", True)
-        reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
+        if cmd == "table-read" and params.get("selector", {}).get("screen_code") == "VQUERY01S":
+            all_cols = ["등록번호", "환자명", "검사코드", "D"]
+            raw_rows = [
+                (0, ["12345678", "홍길동", "AC0089", "Y"]),
+                (1, ["23456789", "김철수", "AC0090", "N"]),
+                (2, ["34567890", "이영희", "AC0093", "Y"]),
+            ]
+            req_cols = list(params.get("columns") or all_cols)
+            unred = set(params.get("unredact_columns") or [])
+            phi = {"등록번호", "환자명"}
+            col_indices = [all_cols.index(c) for c in req_cols if c in all_cols]
+            emit_cols = [all_cols[i] for i in col_indices]
+            unred_cols = [c for c in emit_cols if (not redact) or (c in unred and c not in phi)]
+            out_rows = [{"ordinal": ov, "cells": [vals[i] if ((not redact) or (all_cols[i] in unred and all_cols[i] not in phi)) else f"[REDACTED len={len(vals[i])}]" for i in col_indices]} for ov, vals in raw_rows]
+            reply({"ok": True, "command": cmd, "redacted": len(unred_cols) < len(emit_cols), "data": {
+                "columns": emit_cols, "all_columns": all_cols, "unredacted_columns": unred_cols,
+                "row_count": len(raw_rows), "truncated": False, "rows": out_rows,
+            }, "warnings": []})
+        else:
+            reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
     else:
         reply({"ok": True, "command": cmd, "redacted": True, "data": {"cleared": 1}, "warnings": []})
 """
@@ -362,6 +405,40 @@ class AmisRpaTests(unittest.TestCase):
                     os.environ.pop("AMIS_CTL_PATH", None)
                 else:
                     os.environ["AMIS_CTL_PATH"] = old_ctl
+
+    def test_table_query_where_select_and_phi_guard(self) -> None:
+        loc = amis_rpa.Locator.screen("VQUERY01S").depth(6, control_type="TableControl")
+        self.assertTrue(amis_rpa.is_phi_column("환자명"))
+        self.assertTrue(amis_rpa.is_phi_column("등록번호"))
+        self.assertFalse(amis_rpa.is_phi_column("검사코드"))
+        self.assertEqual(amis_rpa.parse_where_expr("D=Y"), ("D", "eq", "Y"))
+        self.assertEqual(amis_rpa.parse_where_expr("검사코드^=AC00"), ("검사코드", "startswith", "AC00"))
+
+        with amis_rpa.AmisSession(self.ctl, use_bridge=False) as amis:
+            res = amis.table_query(loc, where=["D=Y"], select=["검사코드", "D"])
+            self.assertEqual(res["total_rows"], 3)
+            self.assertEqual(res["matched_rows"], 2)
+            self.assertEqual(res["columns"], ["검사코드", "D"])
+            self.assertEqual([r["cells"]["검사코드"] for r in res["rows"]], ["AC0089", "AC0093"])
+            self.assertEqual([r["row_index"] for r in res["rows"]], [1, 3])
+            self.assertFalse(res["redacted"])
+
+            phi_res = amis.table_query(loc, where=["D!=N"], select=["환자명", "검사코드"])
+            self.assertEqual(phi_res["matched_rows"], 2)
+            self.assertTrue(phi_res["redacted"])
+            self.assertTrue(phi_res["warnings"])
+            self.assertIn("REDACTED", phi_res["rows"][0]["cells"]["환자명"])
+            self.assertEqual(phi_res["rows"][0]["cells"]["검사코드"], "AC0089")
+
+        # Direct Table.query operators & one-shot + CLI --format markdown
+        one = amis_rpa.table_query(loc, where=["D=Y", "검사코드$=93"], select=["검사코드"], ctl=self.ctl)
+        self.assertEqual([r["cells"]["검사코드"] for r in one["rows"]], ["AC0093"])
+
+        md = amis_rpa._format_table_query_cli(res, "markdown")
+        self.assertIn("| row_index | ordinal | 검사코드 | D |", md)
+        self.assertIn("AC0089", md)
+        csv_out = amis_rpa._format_table_query_cli(res, "csv")
+        self.assertIn("AC0093,Y", csv_out)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +34,8 @@ __all__ = [
     "BridgeClient",
     "RecipeStore",
     "check_no_phi_literals",
+    "is_phi_column",
+    "parse_where_expr",
     "run_once",
     "status",
     "windows",
@@ -39,6 +43,7 @@ __all__ = [
     "find",
     "read",
     "table_read",
+    "table_query",
     "table_observe",
     "popups",
     "pick",
@@ -442,6 +447,76 @@ class Row:
     ordinal: int = -1
 
 
+_PHI_COLUMN_SUBSTRINGS = (
+    "등록번호",
+    "환자번호",
+    "병록번호",
+    "차트번호",
+    "환자명",
+    "성명",
+    "주민번호",
+    "주민등록",
+    "생년월일",
+    "전화",
+    "연락처",
+    "휴대폰",
+    "핸드폰",
+    "주소",
+    "patient",
+    "ptid",
+    "rrn",
+    "birth",
+    "phone",
+    "mobile",
+    "address",
+)
+
+
+def is_phi_column(name: str) -> bool:
+    """Return True if column header looks like patient/PHI identifier."""
+    low = name.strip().lower()
+    if not low:
+        return False
+    if low in ("이름", "name"):
+        return True
+    return any(tok in low for tok in _PHI_COLUMN_SUBSTRINGS)
+
+
+def _normalize_col_list(cols: Union[str, Sequence[str], None]) -> List[str]:
+    if cols is None:
+        return []
+    raw_items: Iterable[str]
+    if isinstance(cols, str):
+        raw_items = re.split(r"[,;]", cols)
+    else:
+        raw_items = (part for item in cols for part in re.split(r"[,;]", str(item)))
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in raw_items:
+        tok = item.strip()
+        if tok and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+    return out
+
+
+def parse_where_expr(expr: Union[str, Tuple[str, str, str]]) -> Tuple[str, str, str]:
+    """Parse 'COL=VAL', 'COL!=VAL', 'COL~=VAL', 'COL^=VAL', 'COL$=VAL', or (col, op, val)."""
+    if isinstance(expr, tuple):
+        if len(expr) != 3:
+            raise ValueError(f"Expected 3-tuple (col, op, val), got {expr!r}")
+        col, op, val = str(expr[0]).strip(), str(expr[1]).strip().lower(), str(expr[2])
+        if op not in ("eq", "ne", "contains", "startswith", "endswith"):
+            raise ValueError(f"Unsupported filter operator: {op!r}")
+        return col, op, val
+    text = str(expr)
+    for sep, op in (("!=", "ne"), ("~=", "contains"), ("^=", "startswith"), ("$=", "endswith"), ("=", "eq")):
+        idx = text.find(sep)
+        if idx > 0:
+            return text[:idx].strip(), op, text[idx + len(sep):]
+    raise ValueError(f"Invalid where filter expression: {expr!r} (expected COL=VAL)")
+
+
 @dataclass
 class Table:
     columns: List[str]
@@ -450,6 +525,10 @@ class Table:
     redacted: bool = True
     truncated: bool = False
     total_row_count: int = 0
+    all_columns: List[str] = field(default_factory=list)
+    unredacted_columns: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    source_row_indices: List[int] = field(default_factory=list)
 
     def to_dicts(self) -> List[Dict[str, str]]:
         if not self.columns or len(set(self.columns)) != len(self.columns) or "" in self.columns:
@@ -462,6 +541,9 @@ class Table:
 
     def column_index(self, column: str, occurrence: int = 0) -> int:
         matches = [i for i, name in enumerate(self.columns) if name == column]
+        if not matches:
+            trimmed = column.strip()
+            matches = [i for i, name in enumerate(self.columns) if name.strip() == trimmed]
         if not matches:
             raise KeyError(f"Column not found: {column}")
         if occurrence == 0:
@@ -480,6 +562,66 @@ class Table:
                 ordinal = self.ordinals[idx] if idx < len(self.ordinals) else idx
                 found.append((ordinal, row))
         return found
+
+    def query(
+        self,
+        *,
+        where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]] = (),
+        select: Union[str, Sequence[str], None] = None,
+        limit: int = 0,
+    ) -> "Table":
+        """Filter rows by predicates and optionally project selected columns."""
+        raw_preds = [where] if isinstance(where, str) else list(where)
+        preds = [(self.column_index(col), op, val) for col, op, val in (parse_where_expr(p) for p in raw_preds)]
+
+        sel_names = _normalize_col_list(select)
+        if sel_names:
+            proj_indices = [self.column_index(c) for c in sel_names]
+            out_cols = [self.columns[i] for i in proj_indices]
+        else:
+            proj_indices = list(range(len(self.columns)))
+            out_cols = list(self.columns)
+
+        out_rows: List[List[str]] = []
+        out_ordinals: List[int] = []
+        out_src_indices: List[int] = []
+
+        for r_idx, row in enumerate(self.rows):
+            matched = True
+            for c_idx, op, target in preds:
+                cell = row[c_idx] if c_idx < len(row) else ""
+                if op == "eq":
+                    matched = cell == target
+                elif op == "ne":
+                    matched = cell != target
+                elif op == "contains":
+                    matched = target in cell
+                elif op == "startswith":
+                    matched = cell.startswith(target)
+                elif op == "endswith":
+                    matched = cell.endswith(target)
+                if not matched:
+                    break
+            if not matched:
+                continue
+            out_rows.append([row[i] if i < len(row) else "" for i in proj_indices])
+            out_ordinals.append(self.ordinals[r_idx] if r_idx < len(self.ordinals) else r_idx)
+            out_src_indices.append(self.source_row_indices[r_idx] if r_idx < len(self.source_row_indices) else (r_idx + 1))
+            if limit > 0 and len(out_rows) >= limit:
+                break
+
+        return Table(
+            columns=out_cols,
+            rows=out_rows,
+            ordinals=out_ordinals,
+            redacted=self.redacted,
+            truncated=self.truncated,
+            total_row_count=self.total_row_count or len(self.rows),
+            all_columns=list(self.all_columns or self.columns),
+            unredacted_columns=list(self.unredacted_columns),
+            warnings=list(self.warnings),
+            source_row_indices=out_src_indices,
+        )
 
     def expected_checks(
         self,
@@ -569,14 +711,81 @@ def _parse_table(res: Mapping[str, Any]) -> Table:
     raw_rows = data.get("rows", [])
     rows = [list(r.get("cells", [])) for r in raw_rows]
     ordinals = [int(r.get("ordinal", idx)) for idx, r in enumerate(raw_rows)]
+    cols = list(data.get("columns", []))
     return Table(
-        columns=list(data.get("columns", [])),
+        columns=cols,
         rows=rows,
         ordinals=ordinals,
         redacted=bool(res.get("redacted", True)),
         truncated=bool(data.get("truncated", False)),
         total_row_count=int(data.get("row_count", len(rows))),
+        all_columns=list(data.get("all_columns") or cols),
+        unredacted_columns=list(data.get("unredacted_columns", [])),
+        warnings=[str(w) for w in res.get("warnings", [])],
+        source_row_indices=[idx + 1 for idx in range(len(rows))],
     )
+
+
+def _prepare_safe_table_query(
+    where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]],
+    select: Union[str, Sequence[str], None],
+    unredact_columns: Union[str, Sequence[str], None],
+    raw_values: bool,
+) -> Tuple[List[Tuple[str, str, str]], List[str], Optional[List[str]], List[str], List[str]]:
+    raw_preds = [where] if isinstance(where, str) else list(where)
+    parsed_preds = [parse_where_expr(p) for p in raw_preds]
+    sel_list = _normalize_col_list(select)
+    explicit_unredact = _normalize_col_list(unredact_columns)
+
+    candidates: List[str] = []
+    for c in [col for col, _, _ in parsed_preds] + sel_list + explicit_unredact:
+        if c not in candidates:
+            candidates.append(c)
+
+    safe_unredact: List[str] = []
+    phi_warnings: List[str] = []
+    if not raw_values:
+        for c in candidates:
+            if is_phi_column(c):
+                phi_warnings.append(f"PHI 보호 대상 열은 자동 해제되지 않습니다: {c}")
+            else:
+                safe_unredact.append(c)
+
+    fetch_cols: Optional[List[str]] = None
+    if sel_list:
+        fetch_cols = list(sel_list)
+        for col, _, _ in parsed_preds:
+            if col not in fetch_cols:
+                fetch_cols.append(col)
+
+    return parsed_preds, sel_list, fetch_cols, safe_unredact, phi_warnings
+
+
+def _format_table_query_result(tbl: Table, source_total: int, extra_warnings: Sequence[str] = ()) -> Dict[str, Any]:
+    filtered_warnings: List[str] = []
+    for w in list(tbl.warnings) + list(extra_warnings):
+        if w not in filtered_warnings:
+            filtered_warnings.append(w)
+    unique_cols = len(set(tbl.columns)) == len(tbl.columns) and "" not in tbl.columns
+    rows_out: List[Dict[str, Any]] = []
+    for idx, row in enumerate(tbl.rows):
+        entry: Dict[str, Any] = {
+            "row_index": tbl.source_row_indices[idx] if idx < len(tbl.source_row_indices) else (idx + 1),
+            "ordinal": tbl.ordinals[idx] if idx < len(tbl.ordinals) else idx,
+            "cells": dict(zip(tbl.columns, row)) if unique_cols else list(row),
+        }
+        rows_out.append(entry)
+    return {
+        "ok": True,
+        "total_rows": source_total,
+        "matched_rows": len(rows_out),
+        "columns": list(tbl.columns),
+        "all_columns": list(tbl.all_columns or tbl.columns),
+        "unredacted_columns": list(tbl.unredacted_columns),
+        "redacted": tbl.redacted,
+        "warnings": filtered_warnings,
+        "rows": rows_out,
+    }
 
 
 # ---- Session & One-Shot Execution ----
@@ -812,6 +1021,8 @@ class AmisSession:
         *,
         timeout_ms: int = 60000,
         max_rows: int = 0,
+        columns: Union[str, Sequence[str], None] = None,
+        unredact_columns: Union[str, Sequence[str], None] = None,
         raw: Optional[bool] = None,
     ) -> Table:
         params: Dict[str, Any] = {
@@ -820,8 +1031,39 @@ class AmisSession:
         }
         if max_rows > 0:
             params["max_rows"] = max_rows
+        col_list = _normalize_col_list(columns)
+        if col_list:
+            params["columns"] = col_list
+        unredact_list = _normalize_col_list(unredact_columns)
+        if unredact_list:
+            params["unredact_columns"] = unredact_list
         res = self.request("table-read", params, raw=raw, timeout=max(self.default_timeout, timeout_ms / 1000.0 + 10.0))
         return _parse_table(res)
+
+    def table_query(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]] = (),
+        select: Union[str, Sequence[str], None] = None,
+        unredact_columns: Union[str, Sequence[str], None] = None,
+        limit: int = 0,
+        timeout_ms: int = 60000,
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        use_raw = self.raw_values if raw is None else raw
+        parsed_preds, sel_list, fetch_cols, safe_unredact, phi_warnings = _prepare_safe_table_query(
+            where, select, unredact_columns, use_raw
+        )
+        tbl = self.table_read(
+            selector,
+            timeout_ms=timeout_ms,
+            columns=fetch_cols,
+            unredact_columns=safe_unredact or None,
+            raw=use_raw,
+        )
+        filtered = tbl.query(where=parsed_preds, select=sel_list or None, limit=limit)
+        return _format_table_query_result(filtered, tbl.total_row_count or len(tbl.rows), phi_warnings)
 
     def table_observe(
         self,
@@ -1203,14 +1445,49 @@ def table_read(
     *,
     timeout_ms: int = 60000,
     max_rows: int = 0,
+    columns: Union[str, Sequence[str], None] = None,
+    unredact_columns: Union[str, Sequence[str], None] = None,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Table:
     params: Dict[str, Any] = {"selector": _coerce_selector(selector), "timeout_ms": timeout_ms}
     if max_rows > 0:
         params["max_rows"] = max_rows
+    col_list = _normalize_col_list(columns)
+    if col_list:
+        params["columns"] = col_list
+    unredact_list = _normalize_col_list(unredact_columns)
+    if unredact_list:
+        params["unredact_columns"] = unredact_list
     res = run_once("table-read", params, ctl=ctl, raw_values=raw_values, timeout=max(30.0, timeout_ms / 1000.0 + 10.0))
     return _parse_table(res)
+
+
+def table_query(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]] = (),
+    select: Union[str, Sequence[str], None] = None,
+    unredact_columns: Union[str, Sequence[str], None] = None,
+    limit: int = 0,
+    timeout_ms: int = 60000,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    """Read an AMIS table once, filter/project in memory, and shield PHI columns."""
+    parsed_preds, sel_list, fetch_cols, safe_unredact, phi_warnings = _prepare_safe_table_query(
+        where, select, unredact_columns, raw_values
+    )
+    tbl = table_read(
+        selector,
+        timeout_ms=timeout_ms,
+        columns=fetch_cols,
+        unredact_columns=safe_unredact or None,
+        raw_values=raw_values,
+        ctl=ctl,
+    )
+    filtered = tbl.query(where=parsed_preds, select=sel_list or None, limit=limit)
+    return _format_table_query_result(filtered, tbl.total_row_count or len(tbl.rows), phi_warnings)
 
 
 def table_observe(
@@ -1716,12 +1993,105 @@ def emergency_stop() -> Dict[str, Any]:
 
 # ---- CLI Utility for Agent Cache & Middleware Interaction ----
 
+def _format_table_query_cli(res: Mapping[str, Any], fmt: str) -> str:
+    fmt = fmt.lower()
+    if fmt == "json":
+        return json.dumps(res, ensure_ascii=False, indent=2)
+    cols = ["row_index", "ordinal"] + list(res.get("columns", []))
+    rows = res.get("rows", [])
+    def _row_vals(r: Mapping[str, Any]) -> List[str]:
+        cells = r.get("cells")
+        base = [str(r.get("row_index", "")), str(r.get("ordinal", ""))]
+        if isinstance(cells, Mapping):
+            return base + [str(cells.get(c, "")) for c in res.get("columns", [])]
+        return base + [str(v) for v in (cells or [])]
+    if fmt == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf, lineterminator="\n")
+        w.writerow(cols)
+        for r in rows:
+            w.writerow(_row_vals(r))
+        return buf.getvalue().rstrip("\n")
+    if fmt == "markdown":
+        lines = ["| " + " | ".join(cols) + " |", "| " + " | ".join(["---"] * len(cols)) + " |"]
+        for r in rows:
+            vals = [v.replace("|", "\\|").replace("\r", " ").replace("\n", " ") for v in _row_vals(r)]
+            lines.append("| " + " | ".join(vals) + " |")
+        return "\n".join(lines)
+    raise ValueError(f"Unsupported format: {fmt}")
+
+
 def _cli_main(argv: Sequence[str]) -> int:
     if not argv:
-        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | bridge start|stop|status | interact | inbox [list|pop|clear] | stop]")
+        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | table-query | bridge start|stop|status | interact | inbox [list|pop|clear] | stop]")
         return 2
     store = RecipeStore()
     group = argv[0]
+    if group == "table-query":
+        selector: Optional[Dict[str, Any]] = None
+        screen_code = ""
+        where_exprs: List[str] = []
+        select_cols: List[str] = []
+        unredact_cols: List[str] = []
+        limit = 0
+        timeout_ms = 60000
+        fmt = "json"
+        ctl_arg: Optional[str] = None
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a == "--selector-file" and i + 1 < len(argv):
+                selector = json.loads(Path(argv[i + 1]).read_text(encoding="utf-8"))
+                i += 2
+            elif a == "--selector-json" and i + 1 < len(argv):
+                selector = json.loads(argv[i + 1])
+                i += 2
+            elif a == "--locator" and i + 2 < len(argv):
+                selector = store.load_locator(argv[i + 1], argv[i + 2]).to_dict()
+                i += 3
+            elif a == "--screen-code" and i + 1 < len(argv):
+                screen_code = argv[i + 1]
+                i += 2
+            elif a == "--where" and i + 1 < len(argv):
+                where_exprs.append(argv[i + 1])
+                i += 2
+            elif a == "--select" and i + 1 < len(argv):
+                select_cols.extend(_normalize_col_list(argv[i + 1]))
+                i += 2
+            elif a in ("--unredact", "--unredact-columns") and i + 1 < len(argv):
+                unredact_cols.extend(_normalize_col_list(argv[i + 1]))
+                i += 2
+            elif a == "--limit" and i + 1 < len(argv):
+                limit = int(argv[i + 1])
+                i += 2
+            elif a == "--timeout-ms" and i + 1 < len(argv):
+                timeout_ms = int(argv[i + 1])
+                i += 2
+            elif a == "--format" and i + 1 < len(argv):
+                fmt = argv[i + 1]
+                i += 2
+            elif a == "--ctl" and i + 1 < len(argv):
+                ctl_arg = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        if selector is None:
+            if not screen_code:
+                print("table-query requires --screen-code, --locator, --selector-file, or --selector-json", file=sys.stderr)
+                return 2
+            selector = Locator.screen(screen_code).depth(6, control_type="TableControl").to_dict()
+        res = table_query(
+            selector,
+            where=where_exprs,
+            select=select_cols or None,
+            unredact_columns=unredact_cols or None,
+            limit=limit,
+            timeout_ms=timeout_ms,
+            raw_values=False,
+            ctl=ctl_arg,
+        )
+        print(_format_table_query_cli(res, fmt))
+        return 0
     if group == "stop":
         print(json.dumps(BridgeClient().emergency_stop(), ensure_ascii=False, indent=2))
         return 0
