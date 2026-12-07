@@ -190,6 +190,13 @@
       top.appendChild(del);
       card.appendChild(top);
 
+      if (it.kind === "click" && it.pattern && it.pattern.label) {
+        const patRow = document.createElement("div");
+        patRow.className = "pattern-pill";
+        const cmds = (it.pattern.recommended_commands || []).join(", ");
+        patRow.textContent = cmds ? `패턴: ${it.pattern.label} → ${cmds}` : `패턴: ${it.pattern.label}`;
+        card.appendChild(patRow);
+      }
       if (it.kind === "click" && it.has_value && it.value) {
         const sub = document.createElement("div");
         sub.className = "step-sub";

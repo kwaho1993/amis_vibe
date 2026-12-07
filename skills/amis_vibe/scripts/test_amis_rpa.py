@@ -117,16 +117,19 @@ else:
             "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 1]},
             "control_type": "Edit", "name": "", "has_value": False, "value": "",
             "bounds": {"left": 10, "top": 10, "right": 110, "bottom": 34},
+            "pattern": {"id": "edit_input", "label": "입력 상자(Edit)", "confidence": "high", "recommended_commands": ["input", "read"], "rules": []},
         }})
         reply({"event": "click", "mode": "block", "item": {
             "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 2]},
             "control_type": "Button", "name": "조회", "has_value": False, "value": "",
             "bounds": {"left": 120, "top": 10, "right": 190, "bottom": 34},
+            "pattern": {"id": "standard_click", "label": "일반 클릭 요소", "confidence": "high", "recommended_commands": ["click"], "recommended_mode": "auto", "rules": []},
         }})
         reply({"event": "click", "mode": "block", "item": {
             "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 3]},
             "control_type": "Table", "name": "", "has_value": False, "value": "",
             "bounds": {"left": 10, "top": 50, "right": 300, "bottom": 250},
+            "pattern": {"id": "table_grid", "label": "AMIS 표(Grid)", "confidence": "high", "recommended_commands": ["table-query", "table-read", "table-observe"], "table_selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 3]}, "rules": []},
         }})
         reply({"event": "key", "length": 8, "text_masked": "[REDACTED len=8 shape=dddddddd]", "special_keys": ["Enter"]})
         for raw in sys.stdin:
@@ -376,6 +379,9 @@ class AmisRpaTests(unittest.TestCase):
                 entries = client.inbox_list()
                 self.assertEqual(len(entries), 1)
                 self.assertEqual(entries[0]["note"], "요소1과 요소2가 같으면 대기")
+                self.assertEqual(entries[0]["items"][0]["pattern"]["id"], "edit_input")
+                self.assertEqual(entries[0]["items"][1]["pattern"]["id"], "table_grid")
+                self.assertEqual(entries[0]["items"][1]["pattern"]["table_selector"]["screen_code"], "VTEST001S")
                 self.assertEqual(entries[0]["items"][2]["param_name"], "환자번호")
                 popped = client.inbox_pop()
                 self.assertIsNotNone(popped)

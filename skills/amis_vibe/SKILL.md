@@ -58,9 +58,10 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
     ```bash
     python "<skill_dir>/scripts/amis_rpa.py" interact --input-file choice.json
     ```
-  - **요소 찍기 & 시퀀스 녹화 (`pick` / `sequence`)**:
+  - **요소 찍기 & 시퀀스 녹화 (`pick` / `sequence`) + 자동 패턴 판정(`item.pattern`)**:
     - 툴바에서 **`지정 모드(차단·안전)`** ↔ **`실행하며 녹화(통과)`** 전환을 지원합니다. 통과 모드에서는 키보드 입력 길이·형태만 `[REDACTED len=N shape=...]`로 마스킹해 기록하고, 사용자가 `파라미터명`(예: `{환자번호}`)을 달아 전달할 수 있습니다.
     - 다중 요소 캡처 시 AMIS 화면에 `요소1(빨강)`, `요소2(파랑)`, `요소3(초록)`... 테두리가 라이브로 표시되며, 응답 JSON의 `items`와 `note`(예: *"요소1의 값과 요소2의 값이 같은 경우 요소3에 1개 이상의 행이 나타날 때까지 대기"*)를 함께 받아 조건/대기/루프 로직을 정확히 구현합니다.
+    - **`item.pattern` 결정론적 패턴 준수**: `pick` / `record-stream` / `interact` / `inbox` / `find`는 컨트롤 타입·Name·부모/자식 2층을 분석해 `pattern`(`id`, `recommended_commands`, `recommended_mode`, `table_selector`, `rules`)을 자동 첨부합니다. **에이전트는 추측하지 말고 `pattern.recommended_commands`(표 셀이면 함께 첨부된 `pattern.table_selector`)를 그대로 사용하세요.**
   - **경량 1회성 CLI (`pick` / `highlight`)**:
     - 툴바 없이 단일 토스트만 필요하면 `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --multi`, 단순 테두리 표시/해제는 `highlight` / `highlight-clear`를 직접 쓸 수 있습니다.
   - **상주 툴바 제어**: `python "<skill_dir>/scripts/amis_rpa.py" bridge start|status|stop`, `stop`(긴급중지) 지원. `AmisSession` 실행 중 툴바 `긴급중지`를 누르면 `EmergencyStoppedError`로 즉시 중단됩니다.

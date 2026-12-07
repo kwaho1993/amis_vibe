@@ -41,17 +41,18 @@
 | `status` | — | `self_elevated`, `desktop`, `desktop_is_default`, `amis_process_running`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`(`null` 가능), `amis_hwnd`, `amis_title` |
 | `windows` | — | 깊이 2 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`) |
 | `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..5000) | 중첩 트리 + `visited`, `truncated` |
-| `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` |
+| `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` (각 샘플에 `pattern` 판정 첨부) |
 | `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
 | `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows`, `columns`, `unredact_columns` | `columns`, `all_columns`, `unredacted_columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` (PHI 열·주민번호 패턴은 `unredact_columns`에서도 자동 차단) |
 | `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
 | `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` | `open`, `hwnd`, `confirm_button`, `tree` |
-| `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds` (`items` 배열) |
+| `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds`, `pattern` (`items` 배열) |
 | `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
 | `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
 | `record-stream` | `--mode block\|passthrough`, `--capture-keys`, `--ignore-hwnd <N>` | 미들웨어 툴바용 JSONL 연속 클릭·마스킹 키 스트림 (`stdin`으로 `set_mode`/`set_ignore_hwnd`/`stop`) |
 
 - `table-read` CLI 옵션: `--columns "검사코드,D"` (출력 열 투영), `--unredact-columns "검사코드,D"` (명시한 비-PHI 열만 마스킹 해제; `환자명`/`등록번호`/`주민번호` 등 PHI 열 및 `XXXXXX-XXXXXXX` 패턴은 유지)
+- **결정론적 패턴 판정 (`pattern`)**: `pick`, `record-stream`, `find` 항목에 `{"id": "...", "label": "...", "confidence": "high"|"medium"|"low", "recommended_commands": [...], "recommended_mode": "...", "fallback_pattern": "...", "table_selector": {...}, "rules": [...]}`가 자동 첨부됩니다. 표 행/셀(`table_row_or_cell`)은 상위 `TableControl`의 `table_selector`를 함께 제공하므로 바로 `table-query` / `table-read` / `table-click-row`에 전달하세요.
 
 ### 상태 변경 명령 (에이전트 실행 시 사용자 확인 필요, `AMessageBox` 감지 시 즉시 중단)
 | 명령 | 주요 파라미터 | 설명 |
