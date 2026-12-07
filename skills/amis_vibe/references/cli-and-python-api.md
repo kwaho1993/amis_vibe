@@ -49,6 +49,7 @@
 | `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds` (`items` 배열) |
 | `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
 | `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
+| `record-stream` | `--mode block\|passthrough`, `--capture-keys`, `--ignore-hwnd <N>` | 미들웨어 툴바용 JSONL 연속 클릭·마스킹 키 스트림 (`stdin`으로 `set_mode`/`set_ignore_hwnd`/`stop`) |
 
 ### 상태 변경 명령 (에이전트 실행 시 사용자 확인 필요, `AMessageBox` 감지 시 즉시 중단)
 | 명령 | 주요 파라미터 | 설명 |
@@ -78,9 +79,18 @@
 | `target_not_found` | 1 | `TargetNotFoundError` | 기준 화면·경로·컨트롤 없음 |
 | `action_failed` | 1 | `ActionFailedError` | 패턴/동작/검증 실패 |
 | `timeout` | 1 | `TimeoutError` | 제한시간 초과 |
+| `emergency_stop` | — | `EmergencyStoppedError` | 플로팅 툴바 긴급중지로 중단 |
 
-## 4. Python `amis_rpa.py` 주요 클래스
+## 4. Python `amis_rpa.py` & 플로팅 미들웨어 (`amis_bridge.py`)
 - `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
-- `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`)
+- `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`; 브릿지 실행 시 `긴급중지` 감시 자동 연동)
+- `AmisSession.interact(mode, question="", *, options=..., allow_pick_fallback=True, default_record_mode="block", capture_keys=True)`:
+  - `mode`: `"choice"` (선택/동작승인 + 색상 하이라이트), `"pick"` (요소 찍기), `"sequence"` (다중/통과 녹화)
+  - 반환값: `{"ok": true, "cancelled": false, "answer_type": "choice"|"pick"|"sequence", "selected": {...}|null, "items": [{"ref": "요소1", "color": "red", "kind": "click", "selector": {...}, ...}, {"kind": "key", "text_masked": "[REDACTED len=8 shape=dddddddd]", "param_name": "환자번호", "special_keys": ["Enter"]}], "note": "요소1의 값과..."}`
+- CLI 미들웨어 명령:
+  - `python amis_rpa.py bridge start|status|stop` (`--no-ui`로 헤드리스 테스트 가능)
+  - `python amis_rpa.py interact (--input-file req.json | --mode sequence --question "...")`
+  - `python amis_rpa.py inbox list|pop|clear` (사용자가 툴바에서 선제 캡처해 대기열에 저장한 `요소1..N + note` 조회)
+  - `python amis_rpa.py stop` (긴급중지 트리거)
 - `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
 - `RecipeStore()` (`~/.amis_rpa/local/` 관리)

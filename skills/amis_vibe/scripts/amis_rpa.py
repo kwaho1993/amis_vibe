@@ -12,6 +12,8 @@ import sys
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import urllib.error
+import urllib.request
 
 __all__ = [
     "ctl_path",
@@ -27,6 +29,7 @@ __all__ = [
     "WindowInfo",
     "TableObservation",
     "AmisSession",
+    "BridgeClient",
     "RecipeStore",
     "check_no_phi_literals",
     "run_once",
@@ -41,6 +44,14 @@ __all__ = [
     "pick",
     "highlight",
     "highlight_clear",
+    "bridge_start",
+    "bridge_stop",
+    "bridge_status",
+    "interact",
+    "inbox_list",
+    "inbox_pop",
+    "inbox_clear",
+    "emergency_stop",
     "AmisRpaError",
     "CtlNotFoundError",
     "AccessDeniedError",
@@ -52,6 +63,7 @@ __all__ = [
     "TimeoutError",
     "ProtocolError",
     "PhiLiteralError",
+    "EmergencyStoppedError",
 ]
 
 ctl_path: Union[str, os.PathLike, None] = None
@@ -107,6 +119,10 @@ class PhiLiteralError(AmisRpaError):
     pass
 
 
+class EmergencyStoppedError(AmisRpaError):
+    pass
+
+
 _ERROR_MAP = {
     "access_denied": AccessDeniedError,
     "amis_not_running": AmisNotRunningError,
@@ -117,6 +133,7 @@ _ERROR_MAP = {
     "timeout": TimeoutError,
     "usage": ProtocolError,
     "internal": ProtocolError,
+    "emergency_stop": EmergencyStoppedError,
 }
 
 
@@ -573,13 +590,25 @@ class AmisSession:
         *,
         raw_values: bool = False,
         timeout: float = 30.0,
+        use_bridge: bool = True,
     ) -> None:
         self._ctl = find_ctl(ctl)
         self.raw_values = raw_values
         self.default_timeout = timeout
         self._proc: Optional[subprocess.Popen[str]] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._next_id = 1
+        self._bridge: Optional["BridgeClient"] = BridgeClient() if use_bridge else None
+        self._stop_epoch: Optional[int] = None
+        self._registered_pid: Optional[int] = None
+
+    def _attach_proc_to_bridge(self, proc: subprocess.Popen[str]) -> None:
+        if not self._bridge or proc.pid <= 0:
+            return
+        res = self._bridge.register_job(proc.pid, "amis_ctl serve")
+        if res is not None:
+            self._stop_epoch = int(res.get("stop_epoch", 0))
+            self._registered_pid = proc.pid
 
     def start(self) -> "AmisSession":
         with self._lock:
@@ -594,12 +623,18 @@ class AmisSession:
                 encoding="utf-8",
                 bufsize=1,
             )
+            self._attach_proc_to_bridge(self._proc)
             return self
 
     def close(self) -> None:
         with self._lock:
             proc = self._proc
+            reg_pid = self._registered_pid
             self._proc = None
+            self._registered_pid = None
+            self._stop_epoch = None
+            if self._bridge and reg_pid:
+                self._bridge.unregister_job(reg_pid)
             if proc is None:
                 return
             try:
@@ -630,6 +665,14 @@ class AmisSession:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def _check_emergency_stop(self, command: str) -> None:
+        if not self._bridge or self._stop_epoch is None:
+            return
+        st = self._bridge.state()
+        if st is not None and int(st.get("stop_epoch", 0)) > self._stop_epoch:
+            self.close()
+            raise EmergencyStoppedError("Stopped via AMIS Vibe toolbar", code="emergency_stop", command=command)
+
     def request(
         self,
         command: str,
@@ -643,6 +686,7 @@ class AmisSession:
         payload.setdefault("redact", not use_raw)
 
         with self._lock:
+            self._check_emergency_stop(command)
             if self._proc is None or self._proc.poll() is not None:
                 self._proc = subprocess.Popen(
                     self._ctl + ["serve"],
@@ -653,6 +697,7 @@ class AmisSession:
                     encoding="utf-8",
                     bufsize=1,
                 )
+                self._attach_proc_to_bridge(self._proc)
             proc = self._proc
             assert proc.stdin is not None and proc.stdout is not None
             req_id = self._next_id
@@ -1020,6 +1065,37 @@ class AmisSession:
     def highlight_clear(self) -> Dict[str, Any]:
         return self.request("highlight-clear", {})["data"]
 
+    def interact(
+        self,
+        mode: str = "choice",
+        question: str = "",
+        *,
+        options: Optional[Sequence[Mapping[str, Any]]] = None,
+        allow_pick_fallback: bool = True,
+        default_record_mode: str = "block",
+        capture_keys: bool = True,
+        timeout: float = 300.0,
+        auto_start: bool = True,
+        open_ui: bool = True,
+    ) -> Dict[str, Any]:
+        client = self._bridge or BridgeClient()
+        ctl_override: Optional[str] = self._ctl[0] if len(self._ctl) == 1 else (self._ctl[1] if len(self._ctl) >= 2 and self._ctl[1].endswith(".py") else None)
+        return client.interact(
+            {
+                "mode": mode,
+                "question": question,
+                "options": list(options or []),
+                "allow_pick_fallback": allow_pick_fallback,
+                "default_record_mode": default_record_mode,
+                "capture_keys": capture_keys,
+                "timeout_sec": timeout,
+            },
+            timeout=timeout,
+            auto_start=auto_start,
+            open_ui=open_ui,
+            ctl=ctl_override,
+        )
+
 
 def run_once(
     command: str,
@@ -1378,15 +1454,370 @@ class RecipeStore:
         return filtered
 
 
-# ---- CLI Utility for Agent Cache Inspection ----
+# ---- Floating Middleware Bridge Client & CLI ----
+
+def _encode_interact_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    out = dict(payload)
+    encoded_opts: List[Dict[str, Any]] = []
+    for opt in out.get("options") or []:
+        d = dict(opt)
+        if "selector" in d and d["selector"] is not None:
+            d["selector"] = _coerce_selector(d["selector"])
+        encoded_opts.append(d)
+    if "options" in out or encoded_opts:
+        out["options"] = encoded_opts
+    return out
+
+
+class BridgeClient:
+    """HTTP client communicating with local amis_bridge.py (~/.amis_rpa/local/bridge.json)."""
+
+    def __init__(self, root: Union[str, os.PathLike, None] = None) -> None:
+        self._store = RecipeStore(root)
+
+    @property
+    def bridge_file(self) -> Path:
+        return self._store.root / "bridge.json"
+
+    def _info(self) -> Optional[Dict[str, Any]]:
+        if not self.bridge_file.is_file():
+            return None
+        try:
+            data = json.loads(self.bridge_file.read_text(encoding="utf-8"))
+            if "port" in data and "token" in data:
+                return data
+        except Exception:
+            pass
+        return None
+
+    def _http(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Mapping[str, Any]] = None,
+        *,
+        timeout: float = 5.0,
+    ) -> Dict[str, Any]:
+        info = self._info()
+        if not info:
+            raise ProtocolError("AMIS bridge is not running", code="internal", command=path)
+        url = f"http://127.0.0.1:{int(info['port'])}{path}"
+        headers = {"X-Amis-Token": str(info["token"])}
+        raw_bytes: Optional[bytes] = None
+        if body is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=raw_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as exc:
+            raise ProtocolError(f"Failed to reach AMIS bridge: {exc}", code="internal", command=path) from exc
+
+    def is_running(self) -> bool:
+        return self.state() is not None
+
+    def state(self) -> Optional[Dict[str, Any]]:
+        if not self._info():
+            return None
+        try:
+            res = self._http("GET", "/api/health", timeout=1.5)
+            return res.get("state") if res.get("ok") else None
+        except Exception:
+            return None
+
+    def ensure_started(
+        self,
+        *,
+        open_ui: bool = True,
+        port: int = 0,
+        ctl: Union[str, os.PathLike, None] = None,
+        wait_sec: float = 6.0,
+    ) -> Dict[str, Any]:
+        st = self.state()
+        if st is not None:
+            return st
+        bridge_script = Path(__file__).resolve().parent / "amis_bridge.py"
+        if not bridge_script.is_file():
+            raise ProtocolError(f"amis_bridge.py not found: {bridge_script}", code="internal", command="bridge")
+        args = [sys.executable, str(bridge_script), "--port", str(port)]
+        if not open_ui:
+            args.append("--no-ui")
+        if ctl is not None and str(ctl):
+            args.extend(["--ctl", os.fspath(ctl)])
+        env = dict(os.environ)
+        env["AMIS_RPA_LOCAL_DIR"] = str(self._store.root)
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            st = self.state()
+            if st is not None:
+                return st
+            time.sleep(0.12)
+        raise ProtocolError("Timed out waiting for amis_bridge to start", code="timeout", command="bridge")
+
+    def shutdown(self) -> bool:
+        if not self._info():
+            return False
+        try:
+            self._http("POST", "/api/shutdown", {}, timeout=2.0)
+        except Exception:
+            pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and self.bridge_file.is_file():
+            time.sleep(0.1)
+        return True
+
+    def interact(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout: float = 300.0,
+        auto_start: bool = True,
+        open_ui: bool = True,
+        ctl: Union[str, os.PathLike, None] = None,
+    ) -> Dict[str, Any]:
+        if auto_start:
+            self.ensure_started(open_ui=open_ui, ctl=ctl)
+        encoded = _encode_interact_payload(payload)
+        encoded.setdefault("timeout_sec", timeout)
+        return self._http("POST", "/api/interact", encoded, timeout=max(5.0, float(encoded["timeout_sec"]) + 5.0))
+
+    def emergency_stop(self) -> Dict[str, Any]:
+        return self._http("POST", "/api/emergency-stop", {}, timeout=5.0)
+
+    def register_job(self, pid: int, label: str = "") -> Optional[Dict[str, Any]]:
+        if not self._info():
+            return None
+        try:
+            return self._http("POST", "/api/jobs/register", {"pid": pid, "label": label}, timeout=1.0)
+        except Exception:
+            return None
+
+    def unregister_job(self, pid: int) -> None:
+        if not self._info():
+            return
+        try:
+            self._http("POST", "/api/jobs/unregister", {"pid": pid}, timeout=1.0)
+        except Exception:
+            pass
+
+    def set_working(self, working: bool) -> Optional[Dict[str, Any]]:
+        if not self._info():
+            return None
+        try:
+            return self._http("POST", "/api/status", {"status": "working" if working else "idle"}, timeout=1.0)
+        except Exception:
+            return None
+
+    def inbox_list(self) -> List[Dict[str, Any]]:
+        if self.is_running():
+            return list(self._http("GET", "/api/inbox", timeout=3.0).get("entries", []))
+        inbox_path = self._store.root / "inbox.json"
+        if not inbox_path.is_file():
+            return []
+        try:
+            return list(json.loads(inbox_path.read_text(encoding="utf-8")).get("entries", []))
+        except Exception:
+            return []
+
+    def inbox_pop(self) -> Optional[Dict[str, Any]]:
+        if self.is_running():
+            return self._http("POST", "/api/inbox/pop", {}, timeout=3.0).get("entry")
+        inbox_path = self._store.root / "inbox.json"
+        if not inbox_path.is_file():
+            return None
+        entries = list(json.loads(inbox_path.read_text(encoding="utf-8")).get("entries", []))
+        if not entries:
+            return None
+        first = entries.pop(0)
+        inbox_path.write_text(json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return first
+
+    def inbox_clear(self) -> int:
+        if self.is_running():
+            return int(self._http("POST", "/api/inbox/clear", {}, timeout=3.0).get("cleared", 0))
+        inbox_path = self._store.root / "inbox.json"
+        if not inbox_path.is_file():
+            return 0
+        entries = list(json.loads(inbox_path.read_text(encoding="utf-8")).get("entries", []))
+        n = len(entries)
+        inbox_path.write_text(json.dumps({"version": 1, "entries": []}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return n
+
+
+def bridge_start(*, open_ui: bool = True, port: int = 0, ctl: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
+    return BridgeClient().ensure_started(open_ui=open_ui, port=port, ctl=ctl)
+
+
+def bridge_stop() -> bool:
+    return BridgeClient().shutdown()
+
+
+def bridge_status() -> Optional[Dict[str, Any]]:
+    return BridgeClient().state()
+
+
+def interact(
+    mode: str = "choice",
+    question: str = "",
+    *,
+    options: Optional[Sequence[Mapping[str, Any]]] = None,
+    allow_pick_fallback: bool = True,
+    default_record_mode: str = "block",
+    capture_keys: bool = True,
+    timeout: float = 300.0,
+    auto_start: bool = True,
+    open_ui: bool = True,
+    ctl: Union[str, os.PathLike, None] = None,
+) -> Dict[str, Any]:
+    return BridgeClient().interact(
+        {
+            "mode": mode,
+            "question": question,
+            "options": list(options or []),
+            "allow_pick_fallback": allow_pick_fallback,
+            "default_record_mode": default_record_mode,
+            "capture_keys": capture_keys,
+            "timeout_sec": timeout,
+        },
+        timeout=timeout,
+        auto_start=auto_start,
+        open_ui=open_ui,
+        ctl=ctl,
+    )
+
+
+def inbox_list() -> List[Dict[str, Any]]:
+    return BridgeClient().inbox_list()
+
+
+def inbox_pop() -> Optional[Dict[str, Any]]:
+    return BridgeClient().inbox_pop()
+
+
+def inbox_clear() -> int:
+    return BridgeClient().inbox_clear()
+
+
+def emergency_stop() -> Dict[str, Any]:
+    return BridgeClient().emergency_stop()
+
+
+# ---- CLI Utility for Agent Cache & Middleware Interaction ----
 
 def _cli_main(argv: Sequence[str]) -> int:
-    if len(argv) < 2:
-        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name>]")
+    if not argv:
+        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | bridge start|stop|status | interact | inbox [list|pop|clear] | stop]")
         return 2
     store = RecipeStore()
     group = argv[0]
+    if group == "stop":
+        print(json.dumps(BridgeClient().emergency_stop(), ensure_ascii=False, indent=2))
+        return 0
+    if group == "inbox":
+        action = argv[1] if len(argv) > 1 else "list"
+        bc = BridgeClient()
+        if action == "list":
+            entries = bc.inbox_list()
+            print(json.dumps({"ok": True, "count": len(entries), "entries": entries}, ensure_ascii=False, indent=2))
+            return 0
+        if action == "pop":
+            print(json.dumps({"ok": True, "entry": bc.inbox_pop()}, ensure_ascii=False, indent=2))
+            return 0
+        if action == "clear":
+            print(json.dumps({"ok": True, "cleared": bc.inbox_clear()}, ensure_ascii=False, indent=2))
+            return 0
+        print("Unknown inbox action", file=sys.stderr)
+        return 2
+    if group == "interact":
+        payload: Dict[str, Any] = {}
+        auto_start = True
+        open_ui = True
+        timeout_sec = 300.0
+        ctl_arg: Optional[str] = None
+        i = 1
+        while i < len(argv):
+            a = argv[i]
+            if a == "--input-file" and i + 1 < len(argv):
+                payload.update(json.loads(Path(argv[i + 1]).read_text(encoding="utf-8")))
+                i += 2
+            elif a == "--json" and i + 1 < len(argv):
+                payload.update(json.loads(argv[i + 1]))
+                i += 2
+            elif a == "--mode" and i + 1 < len(argv):
+                payload["mode"] = argv[i + 1]
+                i += 2
+            elif a == "--question" and i + 1 < len(argv):
+                payload["question"] = argv[i + 1]
+                i += 2
+            elif a == "--default-record-mode" and i + 1 < len(argv):
+                payload["default_record_mode"] = argv[i + 1]
+                i += 2
+            elif a == "--timeout" and i + 1 < len(argv):
+                timeout_sec = float(argv[i + 1])
+                i += 2
+            elif a == "--no-auto-start":
+                auto_start = False
+                i += 1
+            elif a == "--no-ui":
+                open_ui = False
+                i += 1
+            elif a == "--ctl" and i + 1 < len(argv):
+                ctl_arg = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        resp = BridgeClient().interact(payload, timeout=timeout_sec, auto_start=auto_start, open_ui=open_ui, ctl=ctl_arg)
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0 if resp.get("ok") else 1
+
+    if len(argv) < 2:
+        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | bridge start|stop|status | interact | inbox | stop]")
+        return 2
     action = argv[1]
+    if group == "bridge":
+        bc = BridgeClient()
+        if action == "start":
+            open_ui = True
+            port = 0
+            ctl_arg: Optional[str] = None
+            i = 2
+            while i < len(argv):
+                if argv[i] == "--no-ui":
+                    open_ui = False
+                    i += 1
+                elif argv[i] == "--port" and i + 1 < len(argv):
+                    port = int(argv[i + 1])
+                    i += 2
+                elif argv[i] == "--ctl" and i + 1 < len(argv):
+                    ctl_arg = argv[i + 1]
+                    i += 2
+                else:
+                    i += 1
+            st = bc.ensure_started(open_ui=open_ui, port=port, ctl=ctl_arg)
+            print(json.dumps({"ok": True, "state": st}, ensure_ascii=False, indent=2))
+            return 0
+        if action == "stop":
+            stopped = bc.shutdown()
+            print(json.dumps({"ok": True, "stopped": stopped}, ensure_ascii=False, indent=2))
+            return 0
+        if action == "status":
+            st = bc.state()
+            print(json.dumps({"ok": st is not None, "running": st is not None, "state": st}, ensure_ascii=False, indent=2))
+            return 0
+        print("Unknown bridge action", file=sys.stderr)
+        return 2
     if group == "recipes" and action == "list":
         screen = None
         ro = None

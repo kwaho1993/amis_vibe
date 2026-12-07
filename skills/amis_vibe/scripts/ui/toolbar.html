@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__TITLE__</title>
+  <link rel="stylesheet" href="/toolbar.css" />
+</head>
+<body class="collapsed">
+  <!-- Collapsed floating pill bar -->
+  <div id="pillView" class="pill-bar">
+    <div class="pill-status" id="pillStatusBtn" title="툴바 펼치기">
+      <span id="pillDot" class="status-dot idle"></span>
+      <span id="pillStatusText" class="pill-text">대기중</span>
+      <span id="inboxBadge" class="inbox-badge hidden">0</span>
+    </div>
+    <button id="pillPickBtn" class="btn btn-soft btn-xs" title="AMIS 화면 요소 찍기 / 시퀀스 녹화">요소 찍기</button>
+    <button id="pillStopBtn" class="btn btn-danger btn-xs" title="진행 중인 작업·녹화·테두리 즉시 중단">■ 중지</button>
+  </div>
+
+  <!-- Expanded interactive middleware card -->
+  <div id="cardView" class="card hidden">
+    <header class="card-header">
+      <div class="header-left">
+        <span id="cardDot" class="status-dot idle"></span>
+        <span class="brand-title">AMIS Vibe</span>
+        <span id="modeBadge" class="mode-badge">대기</span>
+      </div>
+      <div class="header-actions">
+        <button id="collapseBtn" class="btn btn-ghost btn-xs" title="툴바 접기">—</button>
+        <button id="cardStopBtn" class="btn btn-danger btn-xs" title="긴급 중지">■ 긴급중지</button>
+      </div>
+    </header>
+
+    <div id="toastBanner" class="toast hidden"></div>
+
+    <main class="card-body">
+      <!-- Choice / Approval Panel -->
+      <section id="choicePanel" class="panel hidden">
+        <div id="choiceQuestion" class="question-box"></div>
+        <div id="choiceOptions" class="options-list"></div>
+        <p class="hint-text">추가 설명을 붙이려면 아래 입력칸에 먼저 적은 뒤 선택지를 클릭하세요.</p>
+        <div id="fallbackWrap" class="fallback-wrap hidden">
+          <button id="switchToPickBtn" class="btn btn-outline btn-sm">원하는 항목이 없음 → 직접 요소 찍기</button>
+        </div>
+      </section>
+
+      <!-- Pick / Sequence / Pre-capture Panel -->
+      <section id="recordPanel" class="panel hidden">
+        <div id="recordPromptBanner" class="question-box compact hidden"></div>
+
+        <div class="seg-row">
+          <button id="modeBlockBtn" class="seg-btn active" title="클릭을 가로채 AMIS 버튼이 실제로 눌리지 않게 보호합니다">
+            지정 모드 (차단·안전)
+          </button>
+          <button id="modePassBtn" class="seg-btn" title="클릭과 키입력이 실제 AMIS에 전달되어 팝업/메뉴 흐름을 녹화합니다">
+            실행하며 녹화 (통과)
+          </button>
+        </div>
+
+        <div class="record-bar">
+          <label id="captureKeysLabel" class="chk-label" title="통과 모드에서 키보드 입력 길이·형태만 마스킹해 기록">
+            <input type="checkbox" id="captureKeysChk" checked />
+            <span>키보드 입력 포함</span>
+          </label>
+          <div class="record-ctrl">
+            <span id="recordLiveLabel" class="live-pill off">대기</span>
+            <button id="toggleRecordBtn" class="btn btn-soft btn-xs">녹화 시작</button>
+          </div>
+        </div>
+
+        <div id="itemsList" class="items-list"></div>
+      </section>
+
+      <!-- Shared Context Note (available in both choice and record modes) -->
+      <section id="noteSection" class="note-section">
+        <div id="chipsRow" class="chips-row hidden">
+          <span class="chips-label">빠른 참조:</span>
+          <div id="elementChips" class="chips-wrap"></div>
+        </div>
+        <label class="note-label" for="noteInput">추가 설명 (선택)</label>
+        <textarea id="noteInput" class="note-input" rows="3"
+          placeholder="예: 요소1의 값과 요소2의 값이 같은 경우 요소3에 1개 이상의 행이 나타날 때까지 대기"></textarea>
+      </section>
+    </main>
+
+    <footer id="cardFooter" class="card-footer">
+      <div class="footer-left">
+        <button id="clearItemsBtn" class="btn btn-ghost btn-sm hidden">초기화</button>
+      </div>
+      <div class="footer-right">
+        <button id="cancelBtn" class="btn btn-outline btn-sm">닫기</button>
+        <button id="submitBtn" class="btn btn-primary btn-sm">전달</button>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    window.__AMIS_BOOT__ = { token: "__TOKEN__" };
+  </script>
+  <script src="/toolbar.js"></script>
+</body>
+</html>

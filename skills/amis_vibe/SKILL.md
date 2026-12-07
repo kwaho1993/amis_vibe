@@ -18,8 +18,8 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
    - CLI 탐색(`tree`, `find`, `read`, `table-read`, `table-observe`, `popups`)은 기본적으로 값(`value`, 셀 내용, Edit 입력값)을 `[REDACTED len=N shape=...]`로 마스킹합니다. **에이전트 탐색 시 `--raw`를 쓰지 마세요.**
    - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 원문(등록번호·환자명·주민번호·검사결과)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
 2. **상태 변경 전 사용자 확인 & 대화 중 허용 범위 확장**
-   - **읽기 전용 명령**(`status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-observe`, `popups`)은 승인 없이 자유롭게 실행할 수 있습니다.
-   - **상태 변경 명령**(`open-window`, `click`, `input`, `dropdown`, `popup-check`, `popup-row`, `table-click-row`)을 에이전트가 직접 실행하기 전에는 반드시 **대상 화면·컨트롤 경로·수행 동작**을 요약해 사용자 승인을 받으세요.
+   - **읽기 전용 명령**(`status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-observe`, `popups`, `interact`, `inbox`)은 승인 없이 실행할 수 있습니다.
+   - **상태 변경 명령**(`open-window`, `click`, `input`, `dropdown`, `popup-check`, `popup-row`, `table-click-row`)을 에이전트가 직접 실행하기 전에는 반드시 **대상 화면·컨트롤 경로·수행 동작**을 요약해 사용자 승인을 받으세요. AMIS 관련 승인/후보 선택/모호한 요청 구체화는 일반 채팅보다 **플로팅 툴바(`amis_rpa.py interact`)를 우선** 사용합니다(단, `desktop_is_default: false`이거나 툴바 실행이 불가능하면 채팅으로 질문).
    - **허용 범위 확장**: 대화 중 사용자가 명시적으로 허용 범위를 넓힌 경우(예: *"이 화면 조회 버튼 클릭까지는 확인 없이 진행해도 돼"*, *"방금 만든 조회 레시피는 자동 실행 허용"*), 해당 대화에서 합의된 대상·동작 범위에 한해 추가 확인 없이 실행하고, 범위 밖의 입력·저장·전송 동작은 다시 확인을 받으세요.
 3. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
    - `unexpected_message_box`, `ambiguous_target`, `access_denied` 오류가 발생하면 임의로 첫 후보를 고르거나 `확인` 버튼을 누르지 말고 즉시 중단해 사용자에게 보고하세요.
@@ -28,13 +28,14 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
 
 ## 2. 표준 작업 워크플로우
 
-### Step 1: 로컬 캐시 확인 (`~/.amis_rpa/local/`)
-매번 AMIS 트리를 처음부터 탐색하지 말고 먼저 검증된 경로와 레시피를 확인합니다.
+### Step 1: 로컬 캐시 및 사용자 선제 캡처(`inbox`) 확인 (`~/.amis_rpa/local/`)
+매번 AMIS 트리를 처음부터 탐색하지 말고 먼저 검증된 경로·레시피와 사용자가 플로팅 툴바로 미리 찍어둔 캡처를 확인합니다.
 ```bash
+python "<skill_dir>/scripts/amis_rpa.py" inbox list
 python "<skill_dir>/scripts/amis_rpa.py" locators list
 python "<skill_dir>/scripts/amis_rpa.py" recipes list
 ```
-이미 검증된 `Locator`나 파라미터화된 레시피가 있으면 바로 재사용하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)를 따릅니다.
+사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었거나 `inbox`에 항목이 있으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON과 `note`(추가 설명)를 먼저 읽어 작업에 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)를 따릅니다.
 
 ### Step 2: 환경, 데스크톱 격리 및 UIPI 권한 진단
 ```bash
@@ -45,22 +46,23 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
 - **`uipi_ok: false`** (`access_denied`): AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다(`pending_message_box`는 `null`로 미확인). 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
 - **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
 
-### Step 3: 구조 탐색 및 시각적 양방향 협업 (`pick` / `highlight`)
+### Step 3: 구조 탐색 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
 - **부분 트리 조회** (`--redact` 유지):
   ```bash
   "<skill_dir>/scripts/bin/amis_ctl.exe" tree --screen-code VSPSSLR200S --max-depth 3 --max-nodes 150
   ```
-- **사용자 클릭으로 요소 전달받기 (`pick` / `pick --multi`)**:
-  말로 설명하기 어려운 버튼/입력칸/표는 사용자에게 직접 클릭해 달라고 요청해 안정적인 `Selector` JSON을 받습니다.
-  - 우하단에 `녹화중 · ESC로 녹화 중단` 토스트가 뜨고, 클릭을 가로채 **실제 AMIS 버튼이 눌리지 않은 채** `aPanelControl`/`데이터 패널` 앵커·소유 팝업·MSAA 행/셀 순번까지 자동 캡처합니다(`--redact` 적용).
-  - 단일 클릭(자동 종료): `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --prompt "조회 버튼을 클릭해 주세요"`
-  - 연속 다중 클릭(`ESC` 또는 `완료` 단추로 종료): `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --multi`
-- **색상별 테두리로 사용자에게 되묻기 (`highlight` / `highlight-clear`)**:
-  후보가 여러 개이거나 사용자가 말한 요소가 불확실하면, 화면에 색상별 테두리(기본 순서: 빨강 / 파랑 / 초록 / 주황 / 보라)를 띄워 질문하세요.
-  ```bash
-  "<skill_dir>/scripts/bin/amis_ctl.exe" highlight --json '{"items":[{"selector":...,"color":"red","label":"1 · 빨강"},{"selector":...,"color":"blue","label":"2 · 파랑"}]}'
-  ```
-  - 명령은 즉시 반환되며(기본 60초 유지, `ESC`로도 닫힘) 에이전트가 *"화면의 빨강 / 파랑 중 어느 쪽인가요?"* 라고 질문한 뒤, 답변을 받으면 `"<skill_dir>/scripts/bin/amis_ctl.exe" highlight-clear`로 테두리를 지웁니다.
+- **플로팅 미들웨어 UI로 질문·승인·요소/시퀀스 전달받기 (`amis_rpa.py interact`)**:
+  사용자의 AMIS 요청이 모호하거나 후보가 여러 개이거나 상태 변경 승인이 필요하면, 채팅으로 길게 타이핑하게 하지 말고 플로팅 툴바 UI를 띄워 마우스 클릭과 짧은 추가 설명으로 답을 받으세요(미실행 시 자동 기동, `desktop_is_default: false` 등 격리 환경이면 채팅 질문으로 폴백).
+  - **선택지 고르기 / 동작 승인 (`choice`)**: 후보 `selector`에 색상 테두리(`빨강`/`파랑`/`초록`...)를 띄우고 툴바 버튼(`[조회]`, `[이번만 승인]`, `[직접 요소 찍기]`) + `추가 설명`을 받습니다.
+    ```bash
+    python "<skill_dir>/scripts/amis_rpa.py" interact --input-file choice.json
+    ```
+  - **요소 찍기 & 시퀀스 녹화 (`pick` / `sequence`)**:
+    - 툴바에서 **`지정 모드(차단·안전)`** ↔ **`실행하며 녹화(통과)`** 전환을 지원합니다. 통과 모드에서는 키보드 입력 길이·형태만 `[REDACTED len=N shape=...]`로 마스킹해 기록하고, 사용자가 `파라미터명`(예: `{환자번호}`)을 달아 전달할 수 있습니다.
+    - 다중 요소 캡처 시 AMIS 화면에 `요소1(빨강)`, `요소2(파랑)`, `요소3(초록)`... 테두리가 라이브로 표시되며, 응답 JSON의 `items`와 `note`(예: *"요소1의 값과 요소2의 값이 같은 경우 요소3에 1개 이상의 행이 나타날 때까지 대기"*)를 함께 받아 조건/대기/루프 로직을 정확히 구현합니다.
+  - **경량 1회성 CLI (`pick` / `highlight`)**:
+    - 툴바 없이 단일 토스트만 필요하면 `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --multi`, 단순 테두리 표시/해제는 `highlight` / `highlight-clear`를 직접 쓸 수 있습니다.
+  - **상주 툴바 제어**: `python "<skill_dir>/scripts/amis_rpa.py" bridge start|status|stop`, `stop`(긴급중지) 지원. `AmisSession` 실행 중 툴바 `긴급중지`를 누르면 `EmergencyStoppedError`로 즉시 중단됩니다.
 - **안정적 경로 설계 원칙**:
   - AMIS는 `AutomationId`/`RuntimeId`가 재시작마다 바뀌고, 작업 창 열림 순서에 따라 루트 직계 인덱스도 바뀝니다. 항상 `[화면코드]`(`screen_code`)를 기준으로 잡고, 중간에 `Pane / aPanelControl{N}` 또는 `Custom / 데이터 패널` 이름 앵커를 끼워 탐색 사슬(`steps`)을 만드세요.
   - 표는 `TableControl`까지 UIA로 찾은 뒤 `table-read`(MSAA 행 단위 고속 읽기)를 사용하세요. 화면 밖 행·열까지 모두 읽고 절대 MSAA 순번(`ordinal`)을 함께 반환합니다.

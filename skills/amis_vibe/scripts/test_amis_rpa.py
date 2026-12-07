@@ -87,10 +87,46 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
             reply({"id": rid, "ok": True, "command": cmd, "redacted": params.get("redact", True), "data": {"echo": params}, "warnings": []})
 else:
     cmd = sys.argv[1]
-    idx = sys.argv.index("--json")
-    params = json.loads(sys.argv[idx + 1])
-    redact = params.get("redact", True)
-    reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
+    if cmd == "record-stream":
+        reply({"event": "ready", "mode": "block", "capture_keys": True, "redact": True})
+        reply({"event": "click", "mode": "block", "item": {
+            "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 1]},
+            "control_type": "Edit", "name": "", "has_value": False, "value": "",
+            "bounds": {"left": 10, "top": 10, "right": 110, "bottom": 34},
+        }})
+        reply({"event": "click", "mode": "block", "item": {
+            "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 2]},
+            "control_type": "Button", "name": "조회", "has_value": False, "value": "",
+            "bounds": {"left": 120, "top": 10, "right": 190, "bottom": 34},
+        }})
+        reply({"event": "click", "mode": "block", "item": {
+            "selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 3]},
+            "control_type": "Table", "name": "", "has_value": False, "value": "",
+            "bounds": {"left": 10, "top": 50, "right": 300, "bottom": 250},
+        }})
+        reply({"event": "key", "length": 8, "text_masked": "[REDACTED len=8 shape=dddddddd]", "special_keys": ["Enter"]})
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            ctrl = json.loads(raw)
+            if ctrl.get("cmd") == "set_mode":
+                reply({"event": "mode_changed", "mode": ctrl.get("mode", "block")})
+            elif ctrl.get("cmd") == "stop":
+                reply({"event": "stopped", "reason": "cmd"})
+                break
+    elif "--input-file" in sys.argv:
+        p = sys.argv[sys.argv.index("--input-file") + 1]
+        with open(p, encoding="utf-8") as fh:
+            params = json.load(fh)
+        reply({"ok": True, "command": cmd, "redacted": True, "data": {"shown": len(params.get("items", []))}, "warnings": []})
+    elif "--json" in sys.argv:
+        idx = sys.argv.index("--json")
+        params = json.loads(sys.argv[idx + 1])
+        redact = params.get("redact", True)
+        reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
+    else:
+        reply({"ok": True, "command": cmd, "redacted": True, "data": {"cleared": 1}, "warnings": []})
 """
 
 
@@ -226,6 +262,106 @@ class AmisRpaTests(unittest.TestCase):
         self.assertTrue(st_json["ok"])
         for key in ("desktop", "desktop_is_default", "amis_process_running", "pending_message_box"):
             self.assertIn(key, st_json["data"])
+
+    def test_bridge_interact_inbox_and_emergency_stop(self) -> None:
+        import threading, time, urllib.request
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("AMIS_RPA_LOCAL_DIR")
+            old_ctl = os.environ.get("AMIS_CTL_PATH")
+            os.environ["AMIS_RPA_LOCAL_DIR"] = tmp
+            os.environ["AMIS_CTL_PATH"] = str(self.stub_path)
+            client = amis_rpa.BridgeClient(tmp)
+            try:
+                st = client.ensure_started(open_ui=False, ctl=self.stub_path)
+                self.assertEqual(st["status"], "idle")
+
+                # 1. Agent interact (choice + note)
+                result_box = {}
+                def _ask():
+                    result_box["res"] = client.interact(
+                        {
+                            "mode": "choice",
+                            "question": "어느 버튼인가요?",
+                            "options": [
+                                {"id": "opt1", "label": "빨강 · 조회", "color": "red", "bounds": {"left": 10, "top": 10, "right": 80, "bottom": 30}},
+                                {"id": "opt2", "label": "파랑 · 저장", "color": "blue", "bounds": {"left": 90, "top": 10, "right": 160, "bottom": 30}},
+                            ],
+                        },
+                        timeout=10.0,
+                        auto_start=False,
+                    )
+                t = threading.Thread(target=_ask, daemon=True)
+                t.start()
+
+                for _ in range(30):
+                    cur = client.state()
+                    if cur and cur.get("has_prompt"):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(client.state()["has_prompt"])
+                client._http("POST", "/api/submit", {
+                    "selected_id": "opt1",
+                    "selected_label": "빨강 · 조회",
+                    "selected": {"id": "opt1", "label": "빨강 · 조회", "color": "red"},
+                    "note": "조회 후 3행 확인",
+                })
+                t.join(timeout=5.0)
+                ans = result_box["res"]
+                self.assertTrue(ans["ok"])
+                self.assertEqual(ans["answer_type"], "choice")
+                self.assertEqual(ans["selected_id"], "opt1")
+                self.assertEqual(ans["note"], "조회 후 3행 확인")
+
+                # 2. Pre-capture recording -> delete middle element -> renumber + param -> inbox
+                client._http("POST", "/api/record/start", {"mode": "block", "capture_keys": True})
+                for _ in range(40):
+                    cur = client.state()
+                    if cur and cur["items_count"] >= 4:
+                        break
+                    time.sleep(0.05)
+                cur = client.state()
+                self.assertEqual(cur["items_count"], 4)
+                # Delete index 1 (second click) -> remaining clicks must be 요소1(red), 요소2(blue)
+                cur = client._http("POST", "/api/record/item/delete", {"index": 1})["state"]
+                clicks = [x for x in cur["items"] if x["kind"] == "click"]
+                self.assertEqual([c["ref"] for c in clicks], ["요소1", "요소2"])
+                self.assertEqual([c["color"] for c in clicks], ["red", "blue"])
+                client._http("POST", "/api/record/item/param", {"index": 2, "param_name": "환자번호"})
+                sub = client._http("POST", "/api/submit", {"note": "요소1과 요소2가 같으면 대기"})
+                self.assertEqual(sub["mode"], "inbox")
+
+                entries = client.inbox_list()
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["note"], "요소1과 요소2가 같으면 대기")
+                self.assertEqual(entries[0]["items"][2]["param_name"], "환자번호")
+                popped = client.inbox_pop()
+                self.assertIsNotNone(popped)
+                self.assertEqual(client.inbox_list(), [])
+
+                # 3. Emergency stop propagates to attached AmisSession
+                with amis_rpa.AmisSession(self.ctl, use_bridge=True) as amis:
+                    self.assertTrue(amis.status().amis_running)
+                    stop_res = client.emergency_stop()
+                    self.assertGreaterEqual(stop_res["stop_epoch"], 1)
+                    with self.assertRaises(amis_rpa.EmergencyStoppedError):
+                        amis.status()
+
+                # 4. Root index serves toolbar HTML with injected token
+                info = client._info()
+                with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/", timeout=2.0) as r:
+                    html = r.read().decode("utf-8")
+                    self.assertIn(info["token"], html)
+                    self.assertIn(info["title_marker"], html)
+            finally:
+                client.shutdown()
+                if old_env is None:
+                    os.environ.pop("AMIS_RPA_LOCAL_DIR", None)
+                else:
+                    os.environ["AMIS_RPA_LOCAL_DIR"] = old_env
+                if old_ctl is None:
+                    os.environ.pop("AMIS_CTL_PATH", None)
+                else:
+                    os.environ["AMIS_CTL_PATH"] = old_ctl
 
 
 if __name__ == "__main__":
