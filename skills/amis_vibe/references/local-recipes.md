@@ -25,7 +25,11 @@
 | **읽기 전용 레시피 (`read_only=True`)** | 실행 검증 성공 시 **자동 저장** | `RecipeStore.save_recipe`가 PHI 리터럴 검사 수행 |
 | **상태 변경 레시피 (`read_only=False`)** | **사용자 확인 후 저장** | 클릭·입력·선택·저장 포함 스크립트 |
 
-## 3. PHI 파라미터화 필수 규칙
+## 3. 도메인 레시피 계약 (`def run` / `def post_check`) & 실행 게이트
+- 저장하는 재사용 레시피는 `def run(amis, **params)` 및(상태 변경 시 권장) `def post_check(amis, result, **params)` 계약을 따르면 `amis_rpa.py run <name>`으로 바로 실행할 수 있습니다(상세 SOP: [recipe-harness.md](./recipe-harness.md)).
+- `read_only=False` 레시피는 `amis_rpa.py run` 실행 시 `--approve` 플래그가 없으면 `ApprovalRequiredError`(종료 코드 3)로 차단됩니다.
+
+## 4. PHI 파라미터화 필수 규칙
 - 재사용 레시피에는 **환자 등록번호, 주민등록번호, 이름, 특정 일자 등 개인정보/식별자를 절대 하드코딩하지 마세요.**
 - 모든 입력값은 함수 인자 또는 `argparse` CLI 인자로 받아야 합니다.
 - `RecipeStore.save_recipe()`는 `check_no_phi_literals()`로 주민번호형 숫자나 8자리 이상 숫자 문자열 리터럴을 탐지하면 `PhiLiteralError`로 저장을 차단합니다.

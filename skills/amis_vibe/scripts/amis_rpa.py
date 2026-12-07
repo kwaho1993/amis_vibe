@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import ast
 import csv
+import importlib.util
+import inspect
 import io
 import json
 import os
@@ -33,6 +36,7 @@ __all__ = [
     "AmisSession",
     "BridgeClient",
     "RecipeStore",
+    "preflight",
     "check_no_phi_literals",
     "extract_amis_tables_from_tree",
     "is_phi_column",
@@ -70,6 +74,7 @@ __all__ = [
     "ProtocolError",
     "PhiLiteralError",
     "EmergencyStoppedError",
+    "ApprovalRequiredError",
 ]
 
 ctl_path: Union[str, os.PathLike, None] = None
@@ -129,6 +134,19 @@ class EmergencyStoppedError(AmisRpaError):
     pass
 
 
+class ApprovalRequiredError(AmisRpaError):
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: str = "approval_required",
+        command: str = "run",
+        recipe_info: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(message, code=code, command=command)
+        self.recipe_info = recipe_info
+
+
 _ERROR_MAP = {
     "access_denied": AccessDeniedError,
     "amis_not_running": AmisNotRunningError,
@@ -140,6 +158,7 @@ _ERROR_MAP = {
     "usage": ProtocolError,
     "internal": ProtocolError,
     "emergency_stop": EmergencyStoppedError,
+    "approval_required": ApprovalRequiredError,
 }
 
 
@@ -158,6 +177,8 @@ def find_ctl(explicit: Union[str, Sequence[str], os.PathLike, None] = None) -> L
             p = Path(explicit).resolve()
             if not p.is_file():
                 raise CtlNotFoundError(f"amis_ctl not found: {p}", code="ctl_not_found")
+            if p.suffix.lower() == ".py":
+                return [sys.executable, str(p)]
             return [str(p)]
         parts = [os.fspath(x) for x in explicit]
         if not parts:
@@ -1754,29 +1775,248 @@ class RecipeStore:
         read_only: bool,
         description: str,
         params: Sequence[str] = (),
+        param_specs: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        side_effects: str = "",
         allow_phi_check: bool = True,
     ) -> Path:
         self.ensure_dirs()
         _safe_name(name)
-        if allow_phi_check:
-            issues = check_no_phi_literals(code)
-            if issues:
-                raise PhiLiteralError(" / ".join(issues), code="phi_literal", command="save_recipe")
+        report = self.validate_recipe_code(code, read_only=read_only, allow_phi_check=allow_phi_check)
 
         script_path = self.recipe_path(name)
         script_path.write_text(code, encoding="utf-8")
 
         idx = self._load_index()
+        prev = idx.get("recipes", {}).get(name, {})
+        inferred_params = list(params) if params else list(report["params"])
         idx.setdefault("recipes", {})[name] = {
             "file": script_path.name,
             "screen_codes": list(screen_codes),
             "read_only": bool(read_only),
             "description": description,
-            "params": list(params),
+            "side_effects": side_effects,
+            "params": inferred_params,
+            "required_params": list(report["required_params"]),
+            "param_specs": {str(k): dict(v) for k, v in (param_specs or {}).items()},
+            "has_run": bool(report["has_run"]),
+            "has_post_check": bool(report["has_post_check"]),
+            "warnings": list(report["warnings"]),
             "verified_at": _now_iso(),
+            "last_run_at": prev.get("last_run_at"),
+            "last_verified": prev.get("last_verified"),
+            "run_count": int(prev.get("run_count", 0)),
         }
         self.index_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return script_path
+
+    def validate_recipe_code(
+        self,
+        code: str,
+        *,
+        read_only: bool = True,
+        allow_phi_check: bool = True,
+    ) -> Dict[str, Any]:
+        """Static AST + PHI check verifying `def run(amis, ...)` / optional `def post_check(...)`."""
+        try:
+            tree_ast = ast.parse(code)
+        except SyntaxError as exc:
+            raise ProtocolError(f"Recipe syntax error: {exc}", code="usage", command="validate_recipe") from exc
+
+        if allow_phi_check:
+            issues = check_no_phi_literals(code)
+            if issues:
+                raise PhiLiteralError(" / ".join(issues), code="phi_literal", command="save_recipe")
+
+        run_fn: Optional[ast.FunctionDef] = None
+        post_fn: Optional[ast.FunctionDef] = None
+        for node in tree_ast.body:
+            if isinstance(node, ast.FunctionDef):
+                if node.name == "run":
+                    run_fn = node
+                elif node.name == "post_check":
+                    post_fn = node
+
+        params_list: List[str] = []
+        required_list: List[str] = []
+        warnings: List[str] = []
+
+        if run_fn is None:
+            warnings.append("레시피를 `amis_rpa.py run`으로 실행하려면 최상위 `def run(amis, ...)` 함수가 필요합니다.")
+        else:
+            pos_args = list(getattr(run_fn.args, "posonlyargs", [])) + list(run_fn.args.args)
+            rest_pos = pos_args[1:] if pos_args else []
+            n_defaults = len(run_fn.args.defaults)
+            req_cutoff = max(0, len(rest_pos) - n_defaults)
+            for idx_a, a in enumerate(rest_pos):
+                params_list.append(a.arg)
+                if idx_a < req_cutoff:
+                    required_list.append(a.arg)
+            for idx_k, ka in enumerate(run_fn.args.kwonlyargs):
+                params_list.append(ka.arg)
+                if idx_k < len(run_fn.args.kw_defaults) and run_fn.args.kw_defaults[idx_k] is None:
+                    required_list.append(ka.arg)
+
+        if not read_only and post_fn is None:
+            warnings.append("상태 변경 레시피(read_only=False)에는 사후 상태 검증용 `def post_check(amis, result, **params)` 정의를 권장합니다.")
+
+        return {
+            "ok": run_fn is not None,
+            "has_run": run_fn is not None,
+            "has_post_check": post_fn is not None,
+            "params": params_list,
+            "required_params": required_list,
+            "warnings": warnings,
+        }
+
+    def describe_recipe(self, name: str) -> Dict[str, Any]:
+        path = self.recipe_path(name)
+        meta = self._load_index().get("recipes", {}).get(name)
+        if not path.is_file() or meta is None:
+            raise FileNotFoundError(f"Recipe not found: {name}")
+        code = path.read_text(encoding="utf-8")
+        report = self.validate_recipe_code(code, read_only=bool(meta.get("read_only", True)), allow_phi_check=False)
+        params = list(meta.get("params") or report["params"])
+        required = list(meta.get("required_params") if "required_params" in meta else report["required_params"])
+        arg_sample = " ".join(f"--arg {p}=<{p}>" for p in required[:2])
+        read_only = bool(meta.get("read_only", True))
+        example = f"python amis_rpa.py run {name}" + (f" {arg_sample}" if arg_sample else "") + ("" if read_only else " --approve")
+        return {
+            "name": name,
+            "file": path.name,
+            "path": str(path),
+            "screen_codes": list(meta.get("screen_codes", [])),
+            "read_only": read_only,
+            "description": str(meta.get("description", "")),
+            "side_effects": str(meta.get("side_effects", "")),
+            "params": params,
+            "required_params": required,
+            "param_specs": dict(meta.get("param_specs", {})),
+            "has_run": report["has_run"],
+            "has_post_check": report["has_post_check"],
+            "warnings": list(report["warnings"]),
+            "verified_at": meta.get("verified_at"),
+            "last_run_at": meta.get("last_run_at"),
+            "last_verified": meta.get("last_verified"),
+            "run_count": int(meta.get("run_count", 0)),
+            "example_cli": example,
+        }
+
+    @staticmethod
+    def _coerce_param_value(val: Any, spec: Optional[Mapping[str, Any]]) -> Any:
+        if not spec or not isinstance(val, str):
+            return val
+        t = str(spec.get("type", "str")).lower()
+        if t == "int":
+            return int(val)
+        if t == "float":
+            return float(val)
+        if t == "bool":
+            low = val.strip().lower()
+            if low in ("1", "true", "yes", "y", "on"):
+                return True
+            if low in ("0", "false", "no", "n", "off"):
+                return False
+            raise ValueError(f"Invalid boolean literal: {val!r}")
+        if t == "json":
+            return json.loads(val)
+        return val
+
+    def run_recipe(
+        self,
+        name: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        approve: bool = False,
+        dry_run: bool = False,
+        raw_values: bool = False,
+        ctl: Any = None,
+        use_bridge: bool = True,
+    ) -> Dict[str, Any]:
+        desc = self.describe_recipe(name)
+        if not desc["has_run"]:
+            raise ProtocolError(f"Recipe '{name}' does not define `def run(amis, ...)`", code="usage", command="run")
+
+        specs = desc.get("param_specs", {})
+        bound: Dict[str, Any] = {}
+        for k, v in (params or {}).items():
+            try:
+                bound[str(k)] = self._coerce_param_value(v, specs.get(str(k)))
+            except ValueError as exc:
+                raise ProtocolError(f"Invalid value for parameter '{k}': {exc}", code="usage", command="run") from exc
+
+        missing = [p for p in desc["required_params"] if p not in bound]
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "recipe": desc,
+                "bound_params": bound,
+                "missing_params": missing,
+                "requires_approval": not desc["read_only"],
+            }
+
+        if not desc["read_only"] and not approve:
+            raise ApprovalRequiredError(
+                f"상태 변경 레시피('{name}')는 사용자 승인 후 --approve 플래그로 실행해야 합니다.",
+                code="approval_required",
+                command="run",
+                recipe_info=desc,
+            )
+
+        if missing:
+            raise ProtocolError(
+                f"Missing required recipe parameter(s): {', '.join(missing)}",
+                code="usage",
+                command="run",
+            )
+
+        mod_name = f"_amis_recipe_{re.sub(r'[^A-Za-z0-9_]', '_', name)}"
+        spec = importlib.util.spec_from_file_location(mod_name, desc["path"])
+        if spec is None or spec.loader is None:
+            raise ProtocolError(f"Failed to load recipe module: {desc['path']}", code="internal", command="run")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+        run_fn = getattr(mod, "run", None)
+        if not callable(run_fn):
+            raise ProtocolError(f"Recipe '{name}' `run` is not callable", code="usage", command="run")
+
+        t0 = time.monotonic()
+        pc_out: Any = None
+        verified: Optional[bool] = None
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=use_bridge) as amis:
+            result = run_fn(amis, **bound)
+            pc_fn = getattr(mod, "post_check", None)
+            if callable(pc_fn):
+                sig = inspect.signature(pc_fn)
+                accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                pc_kwargs = dict(bound) if accepts_varkw else {
+                    k: v for k, v in bound.items() if k in sig.parameters
+                }
+                pc_out = pc_fn(amis, result, **pc_kwargs)
+                if isinstance(pc_out, Mapping):
+                    verified = bool(pc_out.get("ok", True))
+                else:
+                    verified = bool(pc_out)
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        idx = self._load_index()
+        if name in idx.get("recipes", {}):
+            meta = idx["recipes"][name]
+            meta["last_run_at"] = _now_iso()
+            meta["last_verified"] = verified
+            meta["run_count"] = int(meta.get("run_count", 0)) + 1
+            self.index_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        return {
+            "ok": (verified is not False),
+            "recipe": name,
+            "read_only": desc["read_only"],
+            "result": result,
+            "post_check": pc_out,
+            "verified": verified,
+            "duration_ms": elapsed_ms,
+        }
 
     def load_recipe(self, name: str) -> str:
         path = self.recipe_path(name)
@@ -2061,7 +2301,66 @@ def emergency_stop() -> Dict[str, Any]:
     return BridgeClient().emergency_stop()
 
 
-# ---- CLI Utility for Agent Cache & Middleware Interaction ----
+def preflight(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
+    """Check binary, UIPI, desktop isolation, AMIS status, bridge state, and local cache counts."""
+    store = RecipeStore(local_dir)
+    bc = BridgeClient(local_dir)
+    blockers: List[str] = []
+    status_dict: Optional[Dict[str, Any]] = None
+    try:
+        ctl_cmd = find_ctl(ctl)
+    except CtlNotFoundError as exc:
+        ctl_cmd = []
+        blockers.append(f"amis_ctl_not_found: {exc.message}")
+
+    if ctl_cmd:
+        st = status(ctl=ctl)
+        status_dict = {
+            "version": st.version,
+            "self_elevated": st.self_elevated,
+            "desktop": st.desktop,
+            "desktop_is_default": st.desktop_is_default,
+            "amis_process_running": st.amis_process_running,
+            "amis_running": st.amis_running,
+            "amis_elevated": st.amis_elevated,
+            "uipi_ok": st.uipi_ok,
+            "pending_message_box": st.pending_message_box,
+            "amis_hwnd": st.amis_hwnd,
+            "amis_title": st.amis_title,
+            "warnings": st.warnings,
+        }
+        if not st.desktop_is_default:
+            blockers.append("isolated_desktop")
+        elif st.amis_running and not st.uipi_ok:
+            blockers.append("access_denied")
+        elif not st.amis_running:
+            blockers.append("amis_not_running")
+        if st.pending_message_box is True:
+            blockers.append("pending_message_box")
+
+    bridge_state = bc.state()
+    locs = store.list_locators()
+    recipes = store.list_recipes()
+    inbox_entries = bc.inbox_list()
+    return {
+        "ok": True,
+        "ready": len(blockers) == 0,
+        "blockers": blockers,
+        "ctl": ctl_cmd,
+        "status": status_dict,
+        "bridge_running": bridge_state is not None,
+        "bridge_state": bridge_state,
+        "cache": {
+            "local_dir": str(store.root),
+            "locator_screens": len(locs),
+            "locator_count": sum(len(v) for v in locs.values()),
+            "recipes": len(recipes),
+            "inbox": len(inbox_entries),
+        },
+    }
+
+
+# ---- CLI Utility Entrypoint (delegates to unified argparse CLI in amis_cli.py) ----
 
 def _format_table_query_cli(res: Mapping[str, Any], fmt: str) -> str:
     fmt = fmt.lower()
@@ -2092,196 +2391,11 @@ def _format_table_query_cli(res: Mapping[str, Any], fmt: str) -> str:
 
 
 def _cli_main(argv: Sequence[str]) -> int:
-    if not argv:
-        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | table-query | bridge start|stop|status | interact | inbox [list|pop|clear] | stop]")
-        return 2
-    store = RecipeStore()
-    group = argv[0]
-    if group == "table-query":
-        selector: Optional[Dict[str, Any]] = None
-        screen_code = ""
-        where_exprs: List[str] = []
-        select_cols: List[str] = []
-        unredact_cols: List[str] = []
-        limit = 0
-        timeout_ms = 60000
-        fmt = "json"
-        ctl_arg: Optional[str] = None
-        i = 1
-        while i < len(argv):
-            a = argv[i]
-            if a == "--selector-file" and i + 1 < len(argv):
-                selector = json.loads(Path(argv[i + 1]).read_text(encoding="utf-8"))
-                i += 2
-            elif a == "--selector-json" and i + 1 < len(argv):
-                selector = json.loads(argv[i + 1])
-                i += 2
-            elif a == "--locator" and i + 2 < len(argv):
-                selector = store.load_locator(argv[i + 1], argv[i + 2]).to_dict()
-                i += 3
-            elif a == "--screen-code" and i + 1 < len(argv):
-                screen_code = argv[i + 1]
-                i += 2
-            elif a == "--where" and i + 1 < len(argv):
-                where_exprs.append(argv[i + 1])
-                i += 2
-            elif a == "--select" and i + 1 < len(argv):
-                select_cols.extend(_normalize_col_list(argv[i + 1]))
-                i += 2
-            elif a in ("--unredact", "--unredact-columns") and i + 1 < len(argv):
-                unredact_cols.extend(_normalize_col_list(argv[i + 1]))
-                i += 2
-            elif a == "--limit" and i + 1 < len(argv):
-                limit = int(argv[i + 1])
-                i += 2
-            elif a == "--timeout-ms" and i + 1 < len(argv):
-                timeout_ms = int(argv[i + 1])
-                i += 2
-            elif a == "--format" and i + 1 < len(argv):
-                fmt = argv[i + 1]
-                i += 2
-            elif a == "--ctl" and i + 1 < len(argv):
-                ctl_arg = argv[i + 1]
-                i += 2
-            else:
-                i += 1
-        if selector is None:
-            if not screen_code:
-                print("table-query requires --screen-code, --locator, --selector-file, or --selector-json", file=sys.stderr)
-                return 2
-            selector = Locator.screen(screen_code).depth(6, control_type="TableControl").to_dict()
-        res = table_query(
-            selector,
-            where=where_exprs,
-            select=select_cols or None,
-            unredact_columns=unredact_cols or None,
-            limit=limit,
-            timeout_ms=timeout_ms,
-            raw_values=False,
-            ctl=ctl_arg,
-        )
-        print(_format_table_query_cli(res, fmt))
-        return 0
-    if group == "stop":
-        print(json.dumps(BridgeClient().emergency_stop(), ensure_ascii=False, indent=2))
-        return 0
-    if group == "inbox":
-        action = argv[1] if len(argv) > 1 else "list"
-        bc = BridgeClient()
-        if action == "list":
-            entries = bc.inbox_list()
-            print(json.dumps({"ok": True, "count": len(entries), "entries": entries}, ensure_ascii=False, indent=2))
-            return 0
-        if action == "pop":
-            print(json.dumps({"ok": True, "entry": bc.inbox_pop()}, ensure_ascii=False, indent=2))
-            return 0
-        if action == "clear":
-            print(json.dumps({"ok": True, "cleared": bc.inbox_clear()}, ensure_ascii=False, indent=2))
-            return 0
-        print("Unknown inbox action", file=sys.stderr)
-        return 2
-    if group == "interact":
-        payload: Dict[str, Any] = {}
-        auto_start = True
-        open_ui = True
-        timeout_sec = 300.0
-        ctl_arg: Optional[str] = None
-        i = 1
-        while i < len(argv):
-            a = argv[i]
-            if a == "--input-file" and i + 1 < len(argv):
-                payload.update(json.loads(Path(argv[i + 1]).read_text(encoding="utf-8")))
-                i += 2
-            elif a == "--json" and i + 1 < len(argv):
-                payload.update(json.loads(argv[i + 1]))
-                i += 2
-            elif a == "--mode" and i + 1 < len(argv):
-                payload["mode"] = argv[i + 1]
-                i += 2
-            elif a == "--question" and i + 1 < len(argv):
-                payload["question"] = argv[i + 1]
-                i += 2
-            elif a == "--default-record-mode" and i + 1 < len(argv):
-                payload["default_record_mode"] = argv[i + 1]
-                i += 2
-            elif a == "--timeout" and i + 1 < len(argv):
-                timeout_sec = float(argv[i + 1])
-                i += 2
-            elif a == "--no-auto-start":
-                auto_start = False
-                i += 1
-            elif a == "--no-ui":
-                open_ui = False
-                i += 1
-            elif a == "--ctl" and i + 1 < len(argv):
-                ctl_arg = argv[i + 1]
-                i += 2
-            else:
-                i += 1
-        resp = BridgeClient().interact(payload, timeout=timeout_sec, auto_start=auto_start, open_ui=open_ui, ctl=ctl_arg)
-        print(json.dumps(resp, ensure_ascii=False, indent=2))
-        return 0 if resp.get("ok") else 1
-
-    if len(argv) < 2:
-        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name> | bridge start|stop|status | interact | inbox | stop]")
-        return 2
-    action = argv[1]
-    if group == "bridge":
-        bc = BridgeClient()
-        if action == "start":
-            open_ui = True
-            port = 0
-            ctl_arg: Optional[str] = None
-            i = 2
-            while i < len(argv):
-                if argv[i] == "--no-ui":
-                    open_ui = False
-                    i += 1
-                elif argv[i] == "--port" and i + 1 < len(argv):
-                    port = int(argv[i + 1])
-                    i += 2
-                elif argv[i] == "--ctl" and i + 1 < len(argv):
-                    ctl_arg = argv[i + 1]
-                    i += 2
-                else:
-                    i += 1
-            st = bc.ensure_started(open_ui=open_ui, port=port, ctl=ctl_arg)
-            print(json.dumps({"ok": True, "state": st}, ensure_ascii=False, indent=2))
-            return 0
-        if action == "stop":
-            stopped = bc.shutdown()
-            print(json.dumps({"ok": True, "stopped": stopped}, ensure_ascii=False, indent=2))
-            return 0
-        if action == "status":
-            st = bc.state()
-            print(json.dumps({"ok": st is not None, "running": st is not None, "state": st}, ensure_ascii=False, indent=2))
-            return 0
-        print("Unknown bridge action", file=sys.stderr)
-        return 2
-    if group == "recipes" and action == "list":
-        screen = None
-        ro = None
-        i = 2
-        while i < len(argv):
-            if argv[i] == "--screen-code" and i + 1 < len(argv):
-                screen = argv[i + 1]
-                i += 2
-            elif argv[i] == "--read-only":
-                ro = True
-                i += 1
-            else:
-                i += 1
-        print(json.dumps(store.list_recipes(screen_code=screen, read_only=ro), ensure_ascii=False, indent=2))
-        return 0
-    if group == "locators" and action == "list":
-        screen = argv[2] if len(argv) > 2 else None
-        print(json.dumps(store.list_locators(screen_code=screen), ensure_ascii=False, indent=2))
-        return 0
-    if group == "locators" and action == "show" and len(argv) >= 4:
-        print(json.dumps(store.load_locator(argv[2], argv[3]).to_dict(), ensure_ascii=False, indent=2))
-        return 0
-    print("Unknown command", file=sys.stderr)
-    return 2
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import amis_cli  # noqa: E402
+    return amis_cli.main(argv)
 
 
 if __name__ == "__main__":

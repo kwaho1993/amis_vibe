@@ -197,6 +197,13 @@ else:
                 "columns": emit_cols, "all_columns": all_cols, "unredacted_columns": unred_cols,
                 "row_count": len(raw_rows), "truncated": False, "rows": out_rows,
             }, "warnings": []})
+        elif cmd == "status":
+            reply({"ok": True, "command": cmd, "redacted": redact, "data": {
+                "single_shot": True, "redact": redact, "version": "1.0.0",
+                "self_elevated": True, "desktop": "Default", "desktop_is_default": True,
+                "amis_process_running": True, "amis_running": True, "amis_elevated": True,
+                "uipi_ok": True, "pending_message_box": False, "amis_hwnd": "0x1234", "amis_title": "AMIS3",
+            }, "warnings": []})
         else:
             reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
     else:
@@ -487,6 +494,133 @@ class AmisRpaTests(unittest.TestCase):
             self.assertEqual(tables[0]["path"], [0, 1])
             tbl = tables[0]["table"]
             self.assertEqual(tbl.query(where=["D=Y"], select=["검사코드"]).rows, [["AC0089"], ["AC0093"]])
+
+    def test_unified_cli_help_and_preflight(self) -> None:
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        help_res = subprocess.run([sys.executable, script, "--help"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        for cmd_name in ("preflight", "table-query", "interact", "recipes", "run"):
+            self.assertIn(cmd_name, help_res.stdout)
+
+        run_help = subprocess.run([sys.executable, script, "run", "--help"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run_help.returncode, 0, run_help.stderr)
+        self.assertIn("--approve", run_help.stdout)
+        self.assertIn("--dry-run", run_help.stdout)
+
+        env = dict(os.environ)
+        env["AMIS_RPA_LOCAL_DIR"] = str(Path(self.tmp.name) / "local_preflight")
+        pre = subprocess.run(
+            [sys.executable, script, "preflight", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        data = json.loads(pre.stdout)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["ready"])
+        self.assertEqual(data["blockers"], [])
+
+    def test_recipe_run_post_check_dry_run_and_approval_gate(self) -> None:
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        local_dir = Path(self.tmp.name) / "local_recipes"
+        store = amis_rpa.RecipeStore(local_dir)
+        env = dict(os.environ)
+        env["AMIS_RPA_LOCAL_DIR"] = str(local_dir)
+
+        ro_code = (
+            'import amis_rpa\n'
+            'def run(amis, target_code: str = "AC0089"):\n'
+            '    loc = amis_rpa.Locator.screen("VQUERY01S").depth(6, control_type="TableControl")\n'
+            '    return amis.table_query(loc, where=[f"검사코드={target_code}"], select=["검사코드", "D"])\n'
+            '\n'
+            'def post_check(amis, result, target_code: str = "AC0089"):\n'
+            '    return {"ok": result.get("matched_rows", 0) == 1, "code": target_code}\n'
+        )
+        store.save_recipe(
+            "find_test_code", ro_code,
+            screen_codes=["VQUERY01S"], read_only=True,
+            description="검사코드 단건 조회",
+            param_specs={"target_code": {"type": "str", "description": "조회할 검사코드"}},
+        )
+
+        # describe & validate
+        desc_cli = subprocess.run(
+            [sys.executable, script, "recipes", "describe", "find_test_code"],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(desc_cli.returncode, 0, desc_cli.stderr)
+        desc = json.loads(desc_cli.stdout)["recipe"]
+        self.assertTrue(desc["has_run"])
+        self.assertTrue(desc["has_post_check"])
+        self.assertEqual(desc["params"], ["target_code"])
+
+        # dry-run
+        dry = subprocess.run(
+            [sys.executable, script, "run", "find_test_code", "--arg", "target_code=AC0093", "--dry-run"],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_json = json.loads(dry.stdout)
+        self.assertTrue(dry_json["dry_run"])
+        self.assertFalse(dry_json["requires_approval"])
+
+        # live run with post_check verification
+        live = subprocess.run(
+            [sys.executable, script, "run", "find_test_code", "--arg", "target_code=AC0093", "--no-bridge", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(live.returncode, 0, live.stderr)
+        live_json = json.loads(live.stdout)
+        self.assertTrue(live_json["ok"])
+        self.assertTrue(live_json["verified"])
+        self.assertEqual(live_json["result"]["rows"][0]["cells"]["검사코드"], "AC0093")
+        self.assertEqual(store.describe_recipe("find_test_code")["run_count"], 1)
+
+        # Write recipe (read_only=False): blocked without --approve, passes with --approve
+        wr_code = (
+            'def run(amis, count: int):\n'
+            '    st = amis.status()\n'
+            '    return {"running": st.amis_running, "count": count}\n'
+            '\n'
+            'def post_check(amis, result):\n'
+            '    return {"ok": result["count"] == 2 and result["running"]}\n'
+        )
+        store.save_recipe(
+            "write_action", wr_code,
+            screen_codes=["VQUERY01S"], read_only=False,
+            description="상태 변경 작업 예시",
+            side_effects="대상 행 상태 업데이트",
+            param_specs={"count": {"type": "int"}},
+        )
+        blocked = subprocess.run(
+            [sys.executable, script, "run", "write_action", "--arg", "count=2", "--no-bridge", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(blocked.returncode, 3)
+        self.assertEqual(json.loads(blocked.stdout)["error"]["code"], "approval_required")
+
+        approved = subprocess.run(
+            [sys.executable, script, "run", "write_action", "--arg", "count=2", "--approve", "--no-bridge", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        app_json = json.loads(approved.stdout)
+        self.assertTrue(app_json["verified"])
+        self.assertEqual(app_json["result"]["count"], 2)
+
+        # Missing required parameter -> exit 2
+        missing = subprocess.run(
+            [sys.executable, script, "run", "write_action", "--approve", "--no-bridge", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(missing.returncode, 2)
+
+        # Failing post_check -> verified=False, exit 1
+        fail_pc = subprocess.run(
+            [sys.executable, script, "run", "write_action", "--arg", "count=9", "--approve", "--no-bridge", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(fail_pc.returncode, 1)
+        self.assertFalse(json.loads(fail_pc.stdout)["verified"])
 
 
 if __name__ == "__main__":

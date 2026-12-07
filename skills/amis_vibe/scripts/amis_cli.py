@@ -1,0 +1,476 @@
+"""Unified argparse CLI entrypoint for amis_vibe (`python amis_rpa.py <command> ...`)."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import amis_rpa
+
+
+def _print_json(obj: Any) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _resolve_selector(
+    args: argparse.Namespace,
+    store: amis_rpa.RecipeStore,
+    *,
+    default_depth_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    if getattr(args, "selector_file", None):
+        return json.loads(Path(args.selector_file).read_text(encoding="utf-8"))
+    if getattr(args, "selector_json", None):
+        return json.loads(args.selector_json)
+    if getattr(args, "locator", None):
+        screen, name = args.locator
+        return store.load_locator(screen, name).to_dict()
+
+    path_str = getattr(args, "path", "") or ""
+    path_vals = [int(x.strip()) for x in path_str.replace(";", ",").split(",") if x.strip()] if path_str else []
+    screen_code = getattr(args, "screen_code", "") or ""
+    window_name = getattr(args, "window_name", "") or ""
+    scope = getattr(args, "scope", "") or ""
+    popup = bool(getattr(args, "popup", False))
+
+    if screen_code:
+        loc = amis_rpa.Locator.screen(screen_code, popup=popup)
+        if path_vals:
+            return loc.path(*path_vals).to_dict()
+        if default_depth_type:
+            return loc.depth(6, control_type=default_depth_type).to_dict()
+        return loc.to_dict()
+    if window_name:
+        loc = amis_rpa.Locator.window(window_name, popup=popup)
+        if path_vals:
+            return loc.path(*path_vals).to_dict()
+        if default_depth_type:
+            return loc.depth(6, control_type=default_depth_type).to_dict()
+        return loc.to_dict()
+    if scope == "root":
+        sel: Dict[str, Any] = {"scope": "root", "popup": popup}
+        if path_vals:
+            sel["path"] = path_vals
+        return sel
+    if path_vals:
+        raise amis_rpa.ProtocolError("--path requires --screen-code, --window-name, or --scope root", code="usage", command="selector")
+    raise amis_rpa.ProtocolError(
+        "대상 지정이 필요합니다: --screen-code, --locator, --selector-file, 또는 --selector-json",
+        code="usage",
+        command="selector",
+    )
+
+
+def _add_ctl_opt(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ctl", default=argparse.SUPPRESS, help="amis_ctl.exe 경로 재정의(테스트 스텁 포함)")
+
+
+def _add_selector_opts(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--screen-code", default="", help="AMIS 작업 창 화면코드 (예: VSPSSLR200S)")
+    parser.add_argument("--window-name", default="", help="AMIS 창 제목")
+    parser.add_argument("--scope", default="", choices=["", "root", "subwindow"], help="기준 범위 (root|subwindow)")
+    parser.add_argument("--path", default="", help="0 기반 쉼표 구분 UIA 경로 (예: 0,1,2)")
+    parser.add_argument("--popup", action="store_true", help="소유 WinForms 팝업 기준")
+    parser.add_argument("--locator", nargs=2, metavar=("SCREEN", "NAME"), help="저장된 Locator 사용")
+    parser.add_argument("--selector-file", default="", help="Selector JSON 파일 경로")
+    parser.add_argument("--selector-json", default="", help="Selector JSON 문자열")
+
+
+def _parse_arg_pairs(pairs: Sequence[str]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise amis_rpa.ProtocolError(f"--arg 형식은 KEY=VALUE 여야 합니다: {item!r}", code="usage", command="run")
+        k, v = item.split("=", 1)
+        key = k.strip()
+        if not key:
+            raise amis_rpa.ProtocolError(f"빈 파라미터 이름: {item!r}", code="usage", command="run")
+        out[key] = v
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "권장 워크플로우:\n"
+        "  1) amis_rpa.py preflight               # 환경·권한·데스크톱·캐시 점검\n"
+        "  2) amis_rpa.py recipes list            # 저장된 도메인 레시피 재사용\n"
+        "  3) amis_rpa.py tree --screen-code CODE # 표 하위 생략 트리 + AMIS 표 스키마 요약\n"
+        "  4) amis_rpa.py table-query --screen-code CODE --where \"D=Y\" --select \"검사코드,D\"\n"
+        "  5) amis_rpa.py interact --mode pick    # 모호한 요소/시퀀스는 플로팅 툴바로 협업\n"
+        "  6) amis_rpa.py run <recipe> [--arg k=v] [--dry-run] [--approve]\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="amis_rpa.py",
+        description="AMIS3 Vibe-Coding & RPA Unified CLI (읽기·탐색·표조회·미들웨어·레시피 실행)",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--ctl", default=None, help="amis_ctl.exe 경로 재정의")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    # 1. preflight
+    p_pre = sub.add_parser("preflight", help="AMIS 환경·권한(UIPI)·격리 데스크톱·브릿지·로컬 캐시 점검")
+    _add_ctl_opt(p_pre)
+
+    # 2. status
+    p_st = sub.add_parser("status", help="현재 UIPI 권한·AMIS 실행 상태·AMessageBox 여부 조회")
+    _add_ctl_opt(p_st)
+
+    # 3. windows
+    p_win = sub.add_parser("windows", help="열려 있는 AMIS 깊이 2 작업 창([화면코드]) 목록")
+    _add_ctl_opt(p_win)
+
+    # 4. tree
+    p_tree = sub.add_parser("tree", help="UIA/MSAA 하위 트리 덤프 (기본 Table 하위 생략 + 열 요약)")
+    _add_selector_opts(p_tree)
+    _add_ctl_opt(p_tree)
+    p_tree.add_argument("--tree", dest="tree_kind", default="uia", choices=["uia", "msaa"], help="트리 종류")
+    p_tree.add_argument("--max-depth", type=int, default=3, help="최대 깊이 (1..12)")
+    p_tree.add_argument("--max-nodes", type=int, default=200, help="최대 노드 수 (1..600)")
+    p_tree.add_argument("--no-prune-tables", action="store_true", help="TableControl 하위 생략 끄기")
+
+    # 5. find
+    p_find = sub.add_parser("find", help="혼합 UIA/MSAA 검색 사슬 실행 (+ pattern 자동 판정)")
+    _add_selector_opts(p_find)
+    _add_ctl_opt(p_find)
+    p_find.add_argument("--limit", type=int, default=20, help="표본 최대 개수")
+
+    # 6. read
+    p_read = sub.add_parser("read", help="단일 컨트롤 Name/Value 읽기 (기본 --redact ON)")
+    _add_selector_opts(p_read)
+    _add_ctl_opt(p_read)
+    p_read.add_argument("--property", dest="prop", default="both", choices=["name", "value", "both"])
+    p_read.add_argument("--timeout-ms", type=int, default=5000)
+
+    # 7. table-read
+    p_tr = sub.add_parser("table-read", help="AMIS 표 고속 MSAA 읽기 (전체 행/열 + 선택적 비-PHI 열 해제)")
+    _add_selector_opts(p_tr)
+    _add_ctl_opt(p_tr)
+    p_tr.add_argument("--columns", default="", help="출력 열 쉼표 구분 (예: 검사코드,D)")
+    p_tr.add_argument("--unredact-columns", default="", help="마스킹 해제할 비-PHI 열 (PHI 열·주민번호는 유지)")
+    p_tr.add_argument("--max-rows", type=int, default=0)
+    p_tr.add_argument("--timeout-ms", type=int, default=60000)
+
+    # 8. table-query
+    p_tq = sub.add_parser("table-query", help="표 1회 읽기 + 비-PHI 자동 해제 + 메모리 조건 필터")
+    _add_selector_opts(p_tq)
+    _add_ctl_opt(p_tq)
+    p_tq.add_argument("--where", action="append", default=[], help="필터 식 (COL=VAL, !=, ~=, ^=, $=)")
+    p_tq.add_argument("--select", action="append", default=[], help="반환할 열 (쉼표 구분 가능)")
+    p_tq.add_argument("--unredact", "--unredact-columns", dest="unredact_cols", action="append", default=[], help="추가 비-PHI 해제 열")
+    p_tq.add_argument("--limit", type=int, default=0)
+    p_tq.add_argument("--timeout-ms", type=int, default=60000)
+    p_tq.add_argument("--format", dest="fmt", default="json", choices=["json", "csv", "markdown"])
+
+    # 9. popups
+    p_pop = sub.add_parser("popups", help="소유 WinForms 드롭다운/체크/표 팝업 창 조회")
+    _add_ctl_opt(p_pop)
+    p_pop.add_argument("--screen-code", default="")
+    p_pop.add_argument("--window-name", default="")
+    p_pop.add_argument("--max-depth", type=int, default=3)
+    p_pop.add_argument("--max-nodes", type=int, default=200)
+
+    # 10. pick
+    p_pick = sub.add_parser("pick", help="클릭 가로채기 + 토스트 기반 요소 직접 캡처")
+    _add_ctl_opt(p_pick)
+    p_pick.add_argument("--multi", action="store_true", help="ESC/완료까지 여러 요소 연속 캡처")
+    p_pick.add_argument("--max-count", type=int, default=20)
+    p_pick.add_argument("--timeout-ms", type=int, default=120000)
+    p_pick.add_argument("--prompt", default="")
+
+    # 11. highlight
+    p_hl = sub.add_parser("highlight", help="후보 컨트롤들에 색상 테두리 오버레이 표시")
+    _add_ctl_opt(p_hl)
+    p_hl.add_argument("--input-file", default="")
+    p_hl.add_argument("--json", dest="raw_json", default="")
+    p_hl.add_argument("--duration-ms", type=int, default=60000)
+
+    # 12. highlight-clear
+    p_hlc = sub.add_parser("highlight-clear", help="표시 중인 색상 테두리 오버레이 모두 닫기")
+    _add_ctl_opt(p_hlc)
+
+    # 13. interact
+    p_int = sub.add_parser("interact", help="플로팅 미들웨어 UI로 선택/승인/요소찍기/시퀀스녹화 요청")
+    _add_ctl_opt(p_int)
+    p_int.add_argument("--mode", default="choice", choices=["choice", "pick", "sequence"])
+    p_int.add_argument("--question", default="")
+    p_int.add_argument("--input-file", default="")
+    p_int.add_argument("--json", dest="raw_json", default="")
+    p_int.add_argument("--default-record-mode", default="block", choices=["block", "passthrough"])
+    p_int.add_argument("--timeout", type=float, default=300.0)
+    p_int.add_argument("--no-auto-start", action="store_true")
+    p_int.add_argument("--no-ui", action="store_true")
+
+    # 14. inbox
+    p_inb = sub.add_parser("inbox", help="사용자가 플로팅 툴바에서 선제 캡처한 대기열 조회/소비")
+    p_inb.add_argument("action", nargs="?", default="list", choices=["list", "pop", "clear"])
+
+    # 15. bridge
+    p_br = sub.add_parser("bridge", help="상주 플로팅 미들웨어 툴바 제어 (start|status|stop)")
+    _add_ctl_opt(p_br)
+    p_br.add_argument("action", choices=["start", "status", "stop"])
+    p_br.add_argument("--no-ui", action="store_true")
+    p_br.add_argument("--port", type=int, default=0)
+
+    # 16. stop
+    sub.add_parser("stop", help="미들웨어 긴급중지 트리거 (녹화/하이라이트/실행 세션 즉시 중단)")
+
+    # 17. locators
+    p_loc = sub.add_parser("locators", help="검증된 화면 Locator 캐시 조회 (~/.amis_rpa/local/locators/)")
+    loc_sub = p_loc.add_subparsers(dest="loc_action", required=True, metavar="<action>")
+    p_loc_ls = loc_sub.add_parser("list", help="화면별 저장된 Locator 목록")
+    p_loc_ls.add_argument("screen_code", nargs="?", default=None)
+    p_loc_sh = loc_sub.add_parser("show", help="특정 Locator 상세 JSON 출력")
+    p_loc_sh.add_argument("screen_code")
+    p_loc_sh.add_argument("name")
+
+    # 18. recipes
+    p_rec = sub.add_parser("recipes", help="도메인 레시피 조회·상세설명·정적검증 (~/.amis_rpa/local/recipes/)")
+    rec_sub = p_rec.add_subparsers(dest="rec_action", required=True, metavar="<action>")
+    p_rec_ls = rec_sub.add_parser("list", help="저장된 레시피 목록 조회")
+    p_rec_ls.add_argument("--screen-code", default=None)
+    p_rec_ls.add_argument("--read-only", action="store_true")
+    p_rec_desc = rec_sub.add_parser("describe", help="레시피 계약(인자·부작용·post_check·실행 예시) 확인")
+    p_rec_desc.add_argument("name")
+    p_rec_val = rec_sub.add_parser("validate", help="레시피 파일/이름의 def run/post_check 및 PHI 리터럴 정적 검사")
+    p_rec_val.add_argument("target", help="저장된 레시피 이름 또는 .py 파일 경로")
+    p_rec_val_mode = p_rec_val.add_mutually_exclusive_group()
+    p_rec_val_mode.add_argument("--read-only", action="store_true")
+    p_rec_val_mode.add_argument("--write", action="store_true")
+
+    # 19. run
+    p_run = sub.add_parser("run", help="저장된 도메인 레시피 실행 (`def run` + 선택적 `post_check` 자동 검증)")
+    _add_ctl_opt(p_run)
+    p_run.add_argument("name", help="실행할 레시피 이름")
+    p_run.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE", help="레시피 인자 전달 (반복 가능)")
+    p_run.add_argument("--args-json", default="", help="JSON 객체로 레시피 인자 전달")
+    p_run.add_argument("--args-file", default="", help="JSON 파일에서 레시피 인자 읽기")
+    p_run.add_argument("--dry-run", action="store_true", help="실행하지 않고 인자 바인딩·승인 필요 여부만 검증")
+    p_run.add_argument("--approve", action="store_true", help="read_only=False 상태 변경 레시피 실행 승인")
+    p_run.add_argument("--no-bridge", action="store_true", help="미들웨어 브릿지 등록 비활성화")
+
+    return parser
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv))
+    ctl = getattr(args, "ctl", None)
+    store = amis_rpa.RecipeStore()
+    cmd = args.command
+
+    try:
+        if cmd == "preflight":
+            _print_json(amis_rpa.preflight(ctl=ctl))
+            return 0
+        if cmd == "status":
+            _print_json({"ok": True, "data": asdict(amis_rpa.status(ctl=ctl))})
+            return 0
+        if cmd == "windows":
+            wins = [asdict(w) for w in amis_rpa.windows(ctl=ctl)]
+            _print_json({"ok": True, "count": len(wins), "windows": wins})
+            return 0
+        if cmd == "tree":
+            sel = _resolve_selector(args, store)
+            data = amis_rpa.tree(
+                sel,
+                tree_kind=args.tree_kind,
+                max_depth=args.max_depth,
+                max_nodes=args.max_nodes,
+                prune_tables=not args.no_prune_tables,
+                ctl=ctl,
+            )
+            _print_json({"ok": True, "data": data})
+            return 0
+        if cmd == "find":
+            sel = _resolve_selector(args, store)
+            _print_json({"ok": True, "data": amis_rpa.find(sel, limit=args.limit, ctl=ctl)})
+            return 0
+        if cmd == "read":
+            sel = _resolve_selector(args, store)
+            _print_json({"ok": True, "data": amis_rpa.read(sel, prop=args.prop, timeout_ms=args.timeout_ms, ctl=ctl)})
+            return 0
+        if cmd == "table-read":
+            sel = _resolve_selector(args, store, default_depth_type="TableControl")
+            tbl = amis_rpa.table_read(
+                sel,
+                timeout_ms=args.timeout_ms,
+                max_rows=args.max_rows,
+                columns=args.columns or None,
+                unredact_columns=args.unredact_columns or None,
+                ctl=ctl,
+            )
+            _print_json({
+                "ok": True,
+                "data": {
+                    "columns": tbl.columns,
+                    "all_columns": tbl.all_columns or tbl.columns,
+                    "unredacted_columns": tbl.unredacted_columns,
+                    "row_count": tbl.total_row_count,
+                    "truncated": tbl.truncated,
+                    "redacted": tbl.redacted,
+                    "warnings": tbl.warnings,
+                    "rows": [
+                        {"ordinal": tbl.ordinals[i] if i < len(tbl.ordinals) else i, "cells": r}
+                        for i, r in enumerate(tbl.rows)
+                    ],
+                },
+            })
+            return 0
+        if cmd == "table-query":
+            sel = _resolve_selector(args, store, default_depth_type="TableControl")
+            res = amis_rpa.table_query(
+                sel,
+                where=args.where,
+                select=args.select or None,
+                unredact_columns=args.unredact_cols or None,
+                limit=args.limit,
+                timeout_ms=args.timeout_ms,
+                raw_values=False,
+                ctl=ctl,
+            )
+            print(amis_rpa._format_table_query_cli(res, args.fmt))
+            return 0
+        if cmd == "popups":
+            _print_json({
+                "ok": True,
+                "data": amis_rpa.popups(
+                    screen_code=args.screen_code,
+                    window_name=args.window_name,
+                    max_depth=args.max_depth,
+                    max_nodes=args.max_nodes,
+                    ctl=ctl,
+                ),
+            })
+            return 0
+        if cmd == "pick":
+            _print_json({
+                "ok": True,
+                "data": amis_rpa.pick(
+                    multi=args.multi,
+                    max_count=args.max_count,
+                    timeout_ms=args.timeout_ms,
+                    prompt=args.prompt,
+                    ctl=ctl,
+                ),
+            })
+            return 0
+        if cmd == "highlight":
+            payload: Dict[str, Any] = {}
+            if args.input_file:
+                payload.update(json.loads(Path(args.input_file).read_text(encoding="utf-8")))
+            elif args.raw_json:
+                payload.update(json.loads(args.raw_json))
+            items = payload.get("items") or ([payload] if payload else [])
+            if not items:
+                raise amis_rpa.ProtocolError("highlight requires --json or --input-file with items", code="usage", command="highlight")
+            _print_json({
+                "ok": True,
+                "data": amis_rpa.highlight(items, duration_ms=int(payload.get("duration_ms", args.duration_ms)), ctl=ctl),
+            })
+            return 0
+        if cmd == "highlight-clear":
+            _print_json({"ok": True, "data": amis_rpa.highlight_clear(ctl=ctl)})
+            return 0
+        if cmd == "interact":
+            payload: Dict[str, Any] = {"mode": args.mode}
+            if args.question:
+                payload["question"] = args.question
+            payload["default_record_mode"] = args.default_record_mode
+            if args.input_file:
+                payload.update(json.loads(Path(args.input_file).read_text(encoding="utf-8")))
+            if args.raw_json:
+                payload.update(json.loads(args.raw_json))
+            resp = amis_rpa.BridgeClient().interact(
+                payload,
+                timeout=args.timeout,
+                auto_start=not args.no_auto_start,
+                open_ui=not args.no_ui,
+                ctl=ctl,
+            )
+            _print_json(resp)
+            return 0 if resp.get("ok") else 1
+        if cmd == "inbox":
+            bc = amis_rpa.BridgeClient()
+            if args.action == "list":
+                entries = bc.inbox_list()
+                _print_json({"ok": True, "count": len(entries), "entries": entries})
+            elif args.action == "pop":
+                _print_json({"ok": True, "entry": bc.inbox_pop()})
+            else:
+                _print_json({"ok": True, "cleared": bc.inbox_clear()})
+            return 0
+        if cmd == "bridge":
+            bc = amis_rpa.BridgeClient()
+            if args.action == "start":
+                _print_json({"ok": True, "state": bc.ensure_started(open_ui=not args.no_ui, port=args.port, ctl=ctl)})
+            elif args.action == "stop":
+                _print_json({"ok": True, "stopped": bc.shutdown()})
+            else:
+                st = bc.state()
+                _print_json({"ok": st is not None, "running": st is not None, "state": st})
+            return 0
+        if cmd == "stop":
+            _print_json(amis_rpa.BridgeClient().emergency_stop())
+            return 0
+        if cmd == "locators":
+            if args.loc_action == "list":
+                _print_json(store.list_locators(screen_code=args.screen_code))
+            else:
+                _print_json(store.load_locator(args.screen_code, args.name).to_dict())
+            return 0
+        if cmd == "recipes":
+            if args.rec_action == "list":
+                ro = True if args.read_only else None
+                _print_json(store.list_recipes(screen_code=args.screen_code, read_only=ro))
+            elif args.rec_action == "describe":
+                _print_json({"ok": True, "recipe": store.describe_recipe(args.name)})
+            else:
+                p = Path(args.target)
+                code = p.read_text(encoding="utf-8") if p.is_file() else store.load_recipe(args.target)
+                is_ro = not bool(args.write)
+                rep = store.validate_recipe_code(code, read_only=is_ro, allow_phi_check=True)
+                _print_json(rep)
+                return 0 if rep["ok"] else 2
+            return 0
+        if cmd == "run":
+            params: Dict[str, Any] = {}
+            if args.args_file:
+                params.update(json.loads(Path(args.args_file).read_text(encoding="utf-8")))
+            if args.args_json:
+                params.update(json.loads(args.args_json))
+            params.update(_parse_arg_pairs(args.arg))
+            out = store.run_recipe(
+                args.name,
+                params=params,
+                approve=args.approve,
+                dry_run=args.dry_run,
+                ctl=ctl,
+                use_bridge=not args.no_bridge,
+            )
+            _print_json(out)
+            return 0 if out.get("ok") else 1
+
+    except amis_rpa.ApprovalRequiredError as exc:
+        _print_json({
+            "ok": False,
+            "error": {"code": exc.code, "message": exc.message},
+            "recipe": exc.recipe_info,
+            "hint": "사용자에게 작업 내용/부작용을 확인받은 뒤 `--approve`를 추가해 실행하세요.",
+        })
+        return 3
+    except amis_rpa.AccessDeniedError as exc:
+        _print_json({"ok": False, "error": {"code": exc.code or "access_denied", "message": exc.message}})
+        return 6
+    except (amis_rpa.ProtocolError, amis_rpa.PhiLiteralError, FileNotFoundError, KeyError, ValueError) as exc:
+        code = getattr(exc, "code", "usage") or "usage"
+        _print_json({"ok": False, "error": {"code": code, "message": str(exc)}})
+        return 2
+    except amis_rpa.AmisRpaError as exc:
+        _print_json({"ok": False, "error": {"code": exc.code or "action_failed", "message": exc.message}})
+        return 1
+
+    return 2

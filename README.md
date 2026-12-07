@@ -48,7 +48,7 @@ with AmisSession(raw_values=True) as amis:
 
 1. **환자정보(PHI) 보호 기본 ON & 표 생략 트리·1회 표 조회(`table-query`)**: `tree` 탐색(`max_depth<=12`, `max_nodes<=600`)은 `TableControl` 하위를 자동 생략하고 `pattern`·열 요약만 추출하며, 조건별 표 조회가 필요할 때는 `amis_rpa.py table-query --where "D=Y" --select "검사코드,D"` (또는 `amis_ctl.exe table-read --unredact-columns`)로 표를 한 번에 읽어 필터링합니다(`환자명`·`등록번호`·주민번호 패턴은 자동 차단).
 2. **예상치 못한 팝업·모호한 대상 즉시 중단**: `AMessageBox`가 열려 있거나 탐색 후보가 2개 이상이면 임의로 선택하지 않고 즉시 오류(`unexpected_message_box`, `ambiguous_target`)로 중단합니다.
-3. **상태 변경 전 확인 및 로컬 캐시 재사용**: 조회/탐색은 자유롭게 실행하고, 클릭·입력 등 화면 상태 변경은 사용자 확인 후 실행합니다. 검증된 경로와 파라미터화된 레시피는 `~/.amis_rpa/local/`에 저장해 재사용합니다.
+3. **상태 변경 전 확인 및 도메인 레시피 CLI 승격**: `amis_rpa.py preflight`로 환경을 점검하고, 검증된 업무 스크립트는 `~/.amis_rpa/local/recipes/`에 저장해 `amis_rpa.py run <recipe> --arg ...`로 재사용합니다. `read_only=False` 레시피는 `--approve` 없이는 실행이 차단되며 `def post_check` 사후 검증을 지원합니다.
 4. **시각적 양방향 협업 & 자동 패턴 판정 (`interact` / `pick` / `highlight`)**:
    - **상주 플로팅 툴바 (`amis_bridge.py` + `amis_rpa.py interact`)**: 평소 작은 알약 바로 떠 있다가 에이전트의 선택/승인/시퀀스 녹화 요청 시 펼쳐져 마우스 클릭, 라이브 번호 테두리(`요소1`, `요소2`...), AMIS 특이 패턴 자동 판정 배지(표/드롭다운 3패턴/소유 팝업 등), 마스킹 키 입력 파라미터 지정, 추가 설명(`note`) 전달, 선제 캡처(`inbox`), 원클릭 긴급중지(`stop`)를 지원합니다.
    - `amis_ctl.exe pick` (`--multi` 지원): 클릭을 가로채 실제 AMIS를 건드리지 않고 우하단 `녹화중` 토스트와 함께 클릭한 요소의 안정적 `Locator`를 에이전트에 전달합니다 (`ESC`로 녹화 중단).

@@ -82,21 +82,20 @@
 | `target_not_found` | 1 | `TargetNotFoundError` | 기준 화면·경로·컨트롤 없음 |
 | `action_failed` | 1 | `ActionFailedError` | 패턴/동작/검증 실패 |
 | `timeout` | 1 | `TimeoutError` | 제한시간 초과 |
+| `approval_required` | 3 | `ApprovalRequiredError` | `read_only=False` 레시피를 `--approve` 없이 실행 시도 |
 | `emergency_stop` | — | `EmergencyStoppedError` | 플로팅 툴바 긴급중지로 중단 |
 
-## 4. Python `amis_rpa.py` & 플로팅 미들웨어 (`amis_bridge.py`)
-- `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
-- `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`; 브릿지 실행 시 `긴급중지` 감시 자동 연동)
-- `AmisSession.interact(mode, question="", *, options=..., allow_pick_fallback=True, default_record_mode="block", capture_keys=True)`:
-  - `mode`: `"choice"` (선택/동작승인 + 색상 하이라이트), `"pick"` (요소 찍기), `"sequence"` (다중/통과 녹화)
-  - 반환값: `{"ok": true, "cancelled": false, "answer_type": "choice"|"pick"|"sequence", "selected": {...}|null, "items": [{"ref": "요소1", "color": "red", "kind": "click", "selector": {...}, ...}, {"kind": "key", "text_masked": "[REDACTED len=8 shape=dddddddd]", "param_name": "환자번호", "special_keys": ["Enter"]}], "note": "요소1의 값과..."}`
-- CLI 미들웨어 & 안전 표 조회 명령:
-  - `python amis_rpa.py table-query (--screen-code CODE | --locator SCREEN NAME | --selector-file PATH) --where "D=Y" --select "검사코드,D" [--limit N] [--format json|csv|markdown]` (표 1회 읽기 + 비-PHI 열 자동 해제 + PHI 열 차단 + 메모리 필터)
-  - `python amis_rpa.py bridge start|status|stop` (`--no-ui`로 헤드리스 테스트 가능)
-  - `python amis_rpa.py interact (--input-file req.json | --mode sequence --question "...")`
-  - `python amis_rpa.py inbox list|pop|clear` (사용자가 툴바에서 선제 캡처해 대기열에 저장한 `요소1..N + note` 조회)
-  - `python amis_rpa.py stop` (긴급중지 트리거)
-- `Table.query(where=..., select=..., limit=0)`, `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
-- `table_query(...)` / `AmisSession.table_query(...)` (단일 호출 필터 결과 반환)
-- `extract_amis_tables_from_tree(tree_data)` / `AmisSession.read_screen_tables(screen_code, ...)` (`tree`에서 판정된 AMIS 표만 `Table`/DataFrame으로 일괄 읽기)
-- `RecipeStore()` (`~/.amis_rpa/local/` 관리)
+## 4. 통합 `amis_rpa.py` CLI & 도메인 레시피 실행 (`amis_cli.py`)
+- `python amis_rpa.py --help` / `<command> --help`로 전체 명령과 인자를 조회합니다(`argparse` 기반 단일 진입점).
+- 환경/캐시 점검: `python amis_rpa.py preflight` (`ready`, `blockers`, `status`, `bridge_running`, `cache` 반환)
+- 읽기/탐색: `status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `pick`, `highlight`, `highlight-clear`
+- 미들웨어 협업: `bridge start|status|stop`, `interact`, `inbox list|pop|clear`, `stop`
+- 레시피·Locator 캐시 & 실행:
+  - `python amis_rpa.py locators list [SCREEN]` / `show <SCREEN> <NAME>`
+  - `python amis_rpa.py recipes list [--screen-code CODE] [--read-only]`
+  - `python amis_rpa.py recipes describe <NAME>` / `validate <NAME_OR_PATH> [--read-only|--write]`
+  - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--dry-run] [--approve]` (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
+- Python API:
+  - `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
+  - `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`; 브릿지 실행 시 `긴급중지` 감시 자동 연동)
+  - `AmisSession.interact(...)`, `table_query(...)`, `Table.query(...)`, `extract_amis_tables_from_tree(...)`, `AmisSession.read_screen_tables(...)`, `RecipeStore.run_recipe(...)`, `preflight()`
