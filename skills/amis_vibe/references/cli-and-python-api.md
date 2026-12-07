@@ -46,6 +46,9 @@
 | `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows` | `columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` |
 | `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
 | `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` | `open`, `hwnd`, `confirm_button`, `tree` |
+| `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds` (`items` 배열) |
+| `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
+| `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
 
 ### 상태 변경 명령 (에이전트 실행 시 사용자 확인 필요, `AMessageBox` 감지 시 즉시 중단)
 | 명령 | 주요 파라미터 | 설명 |

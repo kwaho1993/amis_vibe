@@ -38,6 +38,9 @@ __all__ = [
     "table_read",
     "table_observe",
     "popups",
+    "pick",
+    "highlight",
+    "highlight_clear",
     "AmisRpaError",
     "CtlNotFoundError",
     "AccessDeniedError",
@@ -981,6 +984,42 @@ class AmisSession:
             },
         )["data"]
 
+    def pick(
+        self,
+        *,
+        multi: bool = False,
+        max_count: int = 20,
+        timeout_ms: int = 120000,
+        prompt: str = "",
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "multi": multi,
+            "max_count": max_count,
+            "timeout_ms": timeout_ms,
+        }
+        if prompt:
+            params["prompt"] = prompt
+        wait_sec = max(self.default_timeout, timeout_ms / 1000.0 + 10.0)
+        return self.request("pick", params, raw=raw, timeout=wait_sec)["data"]
+
+    def highlight(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        duration_ms: int = 60000,
+    ) -> Dict[str, Any]:
+        encoded: List[Dict[str, Any]] = []
+        for item in items:
+            d = dict(item)
+            if "selector" in d:
+                d["selector"] = _coerce_selector(d["selector"])
+            encoded.append(d)
+        return self.request("highlight", {"items": encoded, "duration_ms": duration_ms})["data"]
+
+    def highlight_clear(self) -> Dict[str, Any]:
+        return self.request("highlight-clear", {})["data"]
+
 
 def run_once(
     command: str,
@@ -1136,6 +1175,44 @@ def popups(
     if window_name:
         params["window_name"] = window_name
     return run_once("popups", params, ctl=ctl, raw_values=raw_values)["data"]
+
+
+def pick(
+    *,
+    multi: bool = False,
+    max_count: int = 20,
+    timeout_ms: int = 120000,
+    prompt: str = "",
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {
+        "multi": multi,
+        "max_count": max_count,
+        "timeout_ms": timeout_ms,
+    }
+    if prompt:
+        params["prompt"] = prompt
+    return run_once("pick", params, ctl=ctl, raw_values=raw_values, timeout=timeout_ms / 1000.0 + 10.0)["data"]
+
+
+def highlight(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    duration_ms: int = 60000,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    encoded: List[Dict[str, Any]] = []
+    for item in items:
+        d = dict(item)
+        if "selector" in d:
+            d["selector"] = _coerce_selector(d["selector"])
+        encoded.append(d)
+    return run_once("highlight", {"items": encoded, "duration_ms": duration_ms}, ctl=ctl)["data"]
+
+
+def highlight_clear(*, ctl: Any = None) -> Dict[str, Any]:
+    return run_once("highlight-clear", {}, ctl=ctl)["data"]
 
 
 # ---- Local Recipe & Locator Store (~/.amis_rpa/local/) ----

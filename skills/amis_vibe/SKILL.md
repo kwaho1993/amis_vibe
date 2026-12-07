@@ -45,11 +45,22 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
 - **`uipi_ok: false`** (`access_denied`): AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다(`pending_message_box`는 `null`로 미확인). 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
 - **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
 
-### Step 3: 구조 탐색 (Raw View + MSAA)
+### Step 3: 구조 탐색 및 시각적 양방향 협업 (`pick` / `highlight`)
 - **부분 트리 조회** (`--redact` 유지):
   ```bash
   "<skill_dir>/scripts/bin/amis_ctl.exe" tree --screen-code VSPSSLR200S --max-depth 3 --max-nodes 150
   ```
+- **사용자 클릭으로 요소 전달받기 (`pick` / `pick --multi`)**:
+  말로 설명하기 어려운 버튼/입력칸/표는 사용자에게 직접 클릭해 달라고 요청해 안정적인 `Selector` JSON을 받습니다.
+  - 우하단에 `녹화중 · ESC로 녹화 중단` 토스트가 뜨고, 클릭을 가로채 **실제 AMIS 버튼이 눌리지 않은 채** `aPanelControl`/`데이터 패널` 앵커·소유 팝업·MSAA 행/셀 순번까지 자동 캡처합니다(`--redact` 적용).
+  - 단일 클릭(자동 종료): `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --prompt "조회 버튼을 클릭해 주세요"`
+  - 연속 다중 클릭(`ESC` 또는 `완료` 단추로 종료): `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --multi`
+- **색상별 테두리로 사용자에게 되묻기 (`highlight` / `highlight-clear`)**:
+  후보가 여러 개이거나 사용자가 말한 요소가 불확실하면, 화면에 색상별 테두리(기본 순서: 빨강 / 파랑 / 초록 / 주황 / 보라)를 띄워 질문하세요.
+  ```bash
+  "<skill_dir>/scripts/bin/amis_ctl.exe" highlight --json '{"items":[{"selector":...,"color":"red","label":"1 · 빨강"},{"selector":...,"color":"blue","label":"2 · 파랑"}]}'
+  ```
+  - 명령은 즉시 반환되며(기본 60초 유지, `ESC`로도 닫힘) 에이전트가 *"화면의 빨강 / 파랑 중 어느 쪽인가요?"* 라고 질문한 뒤, 답변을 받으면 `"<skill_dir>/scripts/bin/amis_ctl.exe" highlight-clear`로 테두리를 지웁니다.
 - **안정적 경로 설계 원칙**:
   - AMIS는 `AutomationId`/`RuntimeId`가 재시작마다 바뀌고, 작업 창 열림 순서에 따라 루트 직계 인덱스도 바뀝니다. 항상 `[화면코드]`(`screen_code`)를 기준으로 잡고, 중간에 `Pane / aPanelControl{N}` 또는 `Custom / 데이터 패널` 이름 앵커를 끼워 탐색 사슬(`steps`)을 만드세요.
   - 표는 `TableControl`까지 UIA로 찾은 뒤 `table-read`(MSAA 행 단위 고속 읽기)를 사용하세요. 화면 밖 행·열까지 모두 읽고 절대 MSAA 순번(`ordinal`)을 함께 반환합니다.

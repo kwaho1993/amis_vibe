@@ -49,3 +49,6 @@ with AmisSession(raw_values=True) as amis:
 1. **환자정보(PHI) 보호 기본 ON**: `amis_ctl.exe` CLI 탐색은 기본적으로 셀/입력칸 값을 `[REDACTED len=N shape=...]`로 마스킹합니다. 원문은 Python 앱 메모리 처리(`AmisSession(raw_values=True)`)에서만 사용하며 로그·대화창 출력은 금지합니다.
 2. **예상치 못한 팝업·모호한 대상 즉시 중단**: `AMessageBox`가 열려 있거나 탐색 후보가 2개 이상이면 임의로 선택하지 않고 즉시 오류(`unexpected_message_box`, `ambiguous_target`)로 중단합니다.
 3. **상태 변경 전 확인 및 로컬 캐시 재사용**: 조회/탐색은 자유롭게 실행하고, 클릭·입력 등 화면 상태 변경은 사용자 확인 후 실행합니다. 검증된 경로와 파라미터화된 레시피는 `~/.amis_rpa/local/`에 저장해 재사용합니다.
+4. **시각적 양방향 협업 (`pick` / `highlight`)**:
+   - `amis_ctl.exe pick` (`--multi` 지원): 클릭을 가로채 실제 AMIS를 건드리지 않고 우하단 `녹화중` 토스트와 함께 클릭한 요소의 안정적 `Locator`를 에이전트에 전달합니다 (`ESC`로 녹화 중단).
+   - `amis_ctl.exe highlight` / `highlight-clear`: 에이전트가 여러 후보 컨트롤에 빨강/파랑/초록 테두리를 화면 위에 표시해 사용자에게 어느 요소인지 되묻고 바로 지울 수 있습니다.

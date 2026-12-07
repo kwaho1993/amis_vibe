@@ -72,6 +72,17 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
             reply({"id": rid, "ok": False, "command": cmd, "error": {
                 "code": "access_denied", "message": "need admin"
             }})
+        elif cmd == "pick":
+            multi = bool(params.get("multi", False))
+            item = {"selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 1]}, "control_type": "Button", "name": "조회"}
+            items = [item, item] if multi else [item]
+            reply({"id": rid, "ok": True, "command": cmd, "redacted": params.get("redact", True),
+                   "data": {"cancelled": False, "multi": multi, "count": len(items), "item": item, "items": items}, "warnings": []})
+        elif cmd == "highlight":
+            reply({"id": rid, "ok": True, "command": cmd, "redacted": True,
+                   "data": {"shown": len(params.get("items", [])), "duration_ms": params.get("duration_ms", 60000), "items": params.get("items", [])}, "warnings": []})
+        elif cmd == "highlight-clear":
+            reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"cleared": 1}, "warnings": []})
         else:
             reply({"id": rid, "ok": True, "command": cmd, "redacted": params.get("redact", True), "data": {"echo": params}, "warnings": []})
 else:
@@ -183,6 +194,21 @@ class AmisRpaTests(unittest.TestCase):
             self.assertFalse(info.amis_running)
             self.assertIsNone(info.pending_message_box)
             self.assertEqual(info.warnings, ["isolated desktop"])
+
+    def test_pick_and_highlight_wrappers(self) -> None:
+        loc = amis_rpa.Locator.screen("VTEST001S").path(0, 1)
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            p1 = amis.pick()
+            self.assertFalse(p1["cancelled"])
+            self.assertEqual(p1["count"], 1)
+            p2 = amis.pick(multi=True, prompt="순서대로 클릭")
+            self.assertTrue(p2["multi"])
+            self.assertEqual(p2["count"], 2)
+            hl = amis.highlight([{"selector": loc, "color": "red"}, {"selector": loc, "color": "blue"}])
+            self.assertEqual(hl["shown"], 2)
+            self.assertEqual(hl["items"][0]["selector"], loc.to_dict())
+            clr = amis.highlight_clear()
+            self.assertEqual(clr["cleared"], 1)
 
     def test_bundled_exe_if_present(self) -> None:
         bundled = Path(__file__).resolve().parent / "bin" / "amis_ctl.exe"
