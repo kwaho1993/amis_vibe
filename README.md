@@ -1,0 +1,51 @@
+# amis_vibe (`amis-rpa`)
+
+AMIS3 Windows UI 자동화·RPA 스크립트 개발·경량 앱 제작·실시간 화면 구조 탐색/진단을 위한 코딩 에이전트 스킬 패키지입니다.  
+네이티브 C++ UIA+MSAA 헤드리스 컨트롤러(`amis_ctl.exe`)와 표준 라이브러리 Python 래퍼(`amis_rpa.py`)가 포함되어 있어 **추가 빌드나 Python 서드파티 설치 없이** 등록 즉시 사용할 수 있습니다.
+
+## 프롬프트만으로 스킬 등록하기
+
+코딩 에이전트(Antigravity, Claude Code, Codex 등)에게 아래처럼 요청하면 자동으로 등록할 수 있습니다.
+
+> `"https://github.com/kwaho1993/amis_vibe.git 스킬 등록해줘"`
+
+### CLI / 수동 설치 방법
+
+- **`npx skills` 사용 (범용)**:
+  ```bash
+  npx skills add kwaho1993/amis_vibe
+  ```
+- **수동 복사 (Antigravity / Claude Code / Codex)**:
+  1. 이 저장소를 클론하거나 다운로드합니다.
+  2. `skills/amis-rpa/` 폴더 전체(내부 `scripts/bin/amis_ctl.exe` 포함)를 아래 위치에 복사합니다.
+     - 워크스페이스 전용: `<project>/.agents/skills/amis-rpa/`
+     - PC 전역(Antigravity): `~/.gemini/config/skills/amis-rpa/`
+
+## 실행 전제 조건
+
+- **OS**: Windows x64 (`amis_ctl.exe` 실행)
+- **Python**: Python 3.8 이상 (표준 라이브러리만 사용, `Table.to_dataframe()` 사용 시에만 `pandas` 선택 설치)
+- **권한(UIPI)**: AMIS3가 관리자 권한으로 실행 중이면 터미널/에이전트/Python 프로세스도 **관리자 권한**이어야 UIA/입력 제어가 가능합니다.
+
+## 빠른 시작 (Python 앱 / 스크립트)
+
+```python
+from amis_rpa import AmisSession, Locator
+
+with AmisSession(raw_values=True) as amis:
+    st = amis.status()
+    if st.amis_running and not st.pending_message_box:
+        tbl_loc = (
+            Locator.screen("SCREEN_CODE")
+            .panel("aPanelControl1")
+            .depth(2, control_type="TableControl")
+        )
+        table = amis.table_read(tbl_loc)
+        print(f"columns={table.columns}, rows={table.total_row_count}")
+```
+
+## 핵심 안전장치
+
+1. **환자정보(PHI) 보호 기본 ON**: `amis_ctl.exe` CLI 탐색은 기본적으로 셀/입력칸 값을 `[REDACTED len=N shape=...]`로 마스킹합니다. 원문은 Python 앱 메모리 처리(`AmisSession(raw_values=True)`)에서만 사용하며 로그·대화창 출력은 금지합니다.
+2. **예상치 못한 팝업·모호한 대상 즉시 중단**: `AMessageBox`가 열려 있거나 탐색 후보가 2개 이상이면 임의로 선택하지 않고 즉시 오류(`unexpected_message_box`, `ambiguous_target`)로 중단합니다.
+3. **상태 변경 전 확인 및 로컬 캐시 재사용**: 조회/탐색은 자유롭게 실행하고, 클릭·입력 등 화면 상태 변경은 사용자 확인 후 실행합니다. 검증된 경로와 파라미터화된 레시피는 `~/.amis_rpa/local/`에 저장해 재사용합니다.

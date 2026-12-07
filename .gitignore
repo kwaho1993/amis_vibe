@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.log
+*.tmp
+.amis_rpa_tmp/
+!skills/amis-rpa/scripts/bin/amis_ctl.exe

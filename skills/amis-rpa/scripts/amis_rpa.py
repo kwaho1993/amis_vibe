@@ -1,0 +1,1336 @@
+"""Headless AMIS3 RPA Python wrapper & local recipe store (stdlib only; pandas optional)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+__all__ = [
+    "ctl_path",
+    "find_ctl",
+    "Condition",
+    "SearchStep",
+    "Locator",
+    "Selector",
+    "Table",
+    "Row",
+    "Cell",
+    "StatusInfo",
+    "WindowInfo",
+    "TableObservation",
+    "AmisSession",
+    "RecipeStore",
+    "check_no_phi_literals",
+    "run_once",
+    "status",
+    "windows",
+    "tree",
+    "find",
+    "read",
+    "table_read",
+    "table_observe",
+    "popups",
+    "AmisRpaError",
+    "CtlNotFoundError",
+    "AccessDeniedError",
+    "AmisNotRunningError",
+    "UnexpectedMessageBoxError",
+    "AmbiguousTargetError",
+    "TargetNotFoundError",
+    "ActionFailedError",
+    "TimeoutError",
+    "ProtocolError",
+    "PhiLiteralError",
+]
+
+ctl_path: Union[str, os.PathLike, None] = None
+
+
+# ---- Exceptions ----
+
+class AmisRpaError(Exception):
+    def __init__(self, message: str = "", *, code: str = "", command: str = ""):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.command = command
+
+
+class CtlNotFoundError(AmisRpaError):
+    pass
+
+
+class AccessDeniedError(AmisRpaError):
+    pass
+
+
+class AmisNotRunningError(AmisRpaError):
+    pass
+
+
+class UnexpectedMessageBoxError(AmisRpaError):
+    pass
+
+
+class AmbiguousTargetError(AmisRpaError):
+    pass
+
+
+class TargetNotFoundError(AmisRpaError):
+    pass
+
+
+class ActionFailedError(AmisRpaError):
+    pass
+
+
+class TimeoutError(AmisRpaError):  # noqa: A001
+    pass
+
+
+class ProtocolError(AmisRpaError):
+    pass
+
+
+class PhiLiteralError(AmisRpaError):
+    pass
+
+
+_ERROR_MAP = {
+    "access_denied": AccessDeniedError,
+    "amis_not_running": AmisNotRunningError,
+    "unexpected_message_box": UnexpectedMessageBoxError,
+    "ambiguous_target": AmbiguousTargetError,
+    "target_not_found": TargetNotFoundError,
+    "action_failed": ActionFailedError,
+    "timeout": TimeoutError,
+    "usage": ProtocolError,
+    "internal": ProtocolError,
+}
+
+
+def _raise_for_error(command: str, err: Mapping[str, Any]) -> None:
+    code = str(err.get("code", "action_failed"))
+    message = str(err.get("message", "Unknown AMIS error"))
+    exc_cls = _ERROR_MAP.get(code, AmisRpaError)
+    raise exc_cls(message, code=code, command=command)
+
+
+# ---- Binary Discovery ----
+
+def find_ctl(explicit: Union[str, Sequence[str], os.PathLike, None] = None) -> List[str]:
+    if explicit is not None:
+        if isinstance(explicit, (str, os.PathLike)):
+            p = Path(explicit).resolve()
+            if not p.is_file():
+                raise CtlNotFoundError(f"amis_ctl not found: {p}", code="ctl_not_found")
+            return [str(p)]
+        parts = [os.fspath(x) for x in explicit]
+        if not parts:
+            raise CtlNotFoundError("Empty ctl command sequence", code="ctl_not_found")
+        return parts
+
+    candidates: List[Tuple[str, Union[str, os.PathLike, None]]] = [
+        ("amis_rpa.ctl_path", ctl_path),
+        ("AMIS_CTL_EXE", os.environ.get("AMIS_CTL_EXE")),
+        ("bundled", Path(__file__).resolve().parent / "bin" / "amis_ctl.exe"),
+    ]
+    for source, val in candidates:
+        if not val:
+            continue
+        p = Path(val).resolve()
+        if p.is_file():
+            return [str(p)]
+        if source != "bundled":
+            raise CtlNotFoundError(f"{source} points to missing file: {p}", code="ctl_not_found")
+    raise CtlNotFoundError(
+        "amis_ctl.exe not found. Build it or set AMIS_CTL_EXE / amis_rpa.ctl_path.",
+        code="ctl_not_found",
+    )
+
+
+# ---- Locator & Condition Builders ----
+
+@dataclass
+class Condition:
+    kind: str = "match"  # "match" | "and" | "or"
+    subject: str = "name"  # "name" | "value" | "type"
+    match: str = "exact"  # "exact" | "contains" | "starts_with" | "ends_with" | "empty" | "not_empty" | "not_equal" | "not_contains"
+    value: str = ""
+    control_type: Union[str, int, None] = None
+    children: List["Condition"] = field(default_factory=list)
+
+    @classmethod
+    def by_type(cls, control_type: Union[str, int]) -> "Condition":
+        return cls(kind="match", subject="type", control_type=control_type)
+
+    @classmethod
+    def by_name(cls, value: str, match: str = "exact") -> "Condition":
+        return cls(kind="match", subject="name", match=match, value=value)
+
+    @classmethod
+    def by_value(cls, value: str, match: str = "exact") -> "Condition":
+        return cls(kind="match", subject="value", match=match, value=value)
+
+    @classmethod
+    def all_of(cls, *children: "Condition") -> "Condition":
+        return cls(kind="and", children=list(children))
+
+    @classmethod
+    def any_of(cls, *children: "Condition") -> "Condition":
+        return cls(kind="or", children=list(children))
+
+    def to_dict(self) -> Dict[str, Any]:
+        if self.kind in ("and", "or"):
+            return {
+                "kind": self.kind,
+                "children": [c.to_dict() for c in self.children],
+            }
+        out: Dict[str, Any] = {"kind": "match", "subject": self.subject}
+        if self.subject == "type":
+            out["control_type"] = self.control_type
+        else:
+            out["match"] = self.match
+            out["value"] = self.value
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Condition":
+        kind = str(data.get("kind", "match"))
+        if kind in ("and", "or"):
+            return cls(
+                kind=kind,
+                children=[cls.from_dict(c) for c in data.get("children", [])],
+            )
+        return cls(
+            kind="match",
+            subject=str(data.get("subject", "name")),
+            match=str(data.get("match", "exact")),
+            value=str(data.get("value", "")),
+            control_type=data.get("control_type"),
+        )
+
+
+@dataclass
+class SearchStep:
+    mode: str = "path"  # "path" | "depth"
+    tree: str = "uia"  # "uia" | "msaa"
+    path: List[int] = field(default_factory=list)
+    depth: int = 2
+    condition: Optional[Condition] = None
+    preferred_index: int = -1
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"mode": self.mode, "tree": self.tree}
+        if self.mode == "path":
+            out["path"] = list(self.path)
+        else:
+            out["depth"] = self.depth
+            if self.condition is not None:
+                out["condition"] = self.condition.to_dict()
+            if self.preferred_index >= 0:
+                out["preferred_index"] = self.preferred_index
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "SearchStep":
+        cond = data.get("condition")
+        return cls(
+            mode=str(data.get("mode", "path")),
+            tree=str(data.get("tree", "uia")),
+            path=[int(x) for x in data.get("path", [])],
+            depth=int(data.get("depth", 2)),
+            condition=Condition.from_dict(cond) if isinstance(cond, Mapping) else None,
+            preferred_index=int(data.get("preferred_index", -1)),
+        )
+
+
+@dataclass
+class Locator:
+    scope: str = "root"  # "root" | "subwindow"
+    screen_code: str = ""
+    window_name: str = ""
+    popup: bool = False
+    path_indexes: List[int] = field(default_factory=list)
+    accessible_path: List[int] = field(default_factory=list)
+    steps: List[SearchStep] = field(default_factory=list)
+    timeout_ms: int = 10000
+    x_ratio: float = 0.5
+    y_ratio: float = 0.5
+    popup_check_index: int = -1
+
+    @classmethod
+    def screen(cls, screen_code: str, *, popup: bool = False, timeout_ms: int = 10000) -> "Locator":
+        return cls(scope="subwindow", screen_code=screen_code, popup=popup, timeout_ms=timeout_ms)
+
+    @classmethod
+    def window(cls, window_name: str, *, popup: bool = False, timeout_ms: int = 10000) -> "Locator":
+        return cls(scope="subwindow", window_name=window_name, popup=popup, timeout_ms=timeout_ms)
+
+    @classmethod
+    def root(cls, *, popup: bool = False, timeout_ms: int = 10000) -> "Locator":
+        return cls(scope="root", popup=popup, timeout_ms=timeout_ms)
+
+    def _clone(self) -> "Locator":
+        return Locator(
+            scope=self.scope,
+            screen_code=self.screen_code,
+            window_name=self.window_name,
+            popup=self.popup,
+            path_indexes=list(self.path_indexes),
+            accessible_path=list(self.accessible_path),
+            steps=[SearchStep.from_dict(s.to_dict()) for s in self.steps],
+            timeout_ms=self.timeout_ms,
+            x_ratio=self.x_ratio,
+            y_ratio=self.y_ratio,
+            popup_check_index=self.popup_check_index,
+        )
+
+    def path(self, *indexes: int, tree: str = "uia") -> "Locator":
+        loc = self._clone()
+        if tree == "uia" and not loc.steps:
+            loc.path_indexes.extend(int(i) for i in indexes)
+        else:
+            if loc.path_indexes and not loc.steps:
+                loc.steps.append(SearchStep(mode="path", tree="uia", path=list(loc.path_indexes)))
+                loc.path_indexes.clear()
+            loc.steps.append(SearchStep(mode="path", tree=tree, path=[int(i) for i in indexes]))
+        return loc
+
+    def accessible(self, *indexes: int) -> "Locator":
+        loc = self._clone()
+        loc.accessible_path.extend(int(i) for i in indexes)
+        return loc
+
+    def depth(
+        self,
+        depth: int = 2,
+        *,
+        tree: str = "uia",
+        control_type: Union[str, int, None] = None,
+        name: Optional[str] = None,
+        name_match: str = "exact",
+        value: Optional[str] = None,
+        value_match: str = "exact",
+        condition: Optional[Condition] = None,
+        preferred_index: int = -1,
+    ) -> "Locator":
+        loc = self._clone()
+        if loc.path_indexes and not loc.steps:
+            loc.steps.append(SearchStep(mode="path", tree="uia", path=list(loc.path_indexes)))
+            loc.path_indexes.clear()
+
+        if condition is None:
+            parts: List[Condition] = []
+            if control_type is not None:
+                parts.append(Condition.by_type(control_type))
+            if name is not None:
+                parts.append(Condition.by_name(name, match=name_match))
+            if value is not None:
+                parts.append(Condition.by_value(value, match=value_match))
+            if not parts:
+                raise ValueError("Specify condition or at least one of control_type/name/value.")
+            condition = parts[0] if len(parts) == 1 else Condition.all_of(*parts)
+
+        loc.steps.append(
+            SearchStep(
+                mode="depth",
+                tree=tree,
+                depth=depth,
+                condition=condition,
+                preferred_index=preferred_index,
+            )
+        )
+        return loc
+
+    def panel(self, name: str) -> "Locator":
+        ct = "CustomControl" if name == "데이터 패널" else "PaneControl"
+        return self.depth(1, tree="uia", control_type=ct, name=name, name_match="exact")
+
+    def as_popup(self, enabled: bool = True) -> "Locator":
+        loc = self._clone()
+        loc.popup = enabled
+        return loc
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "scope": self.scope,
+            "popup": self.popup,
+            "timeout_ms": self.timeout_ms,
+        }
+        if self.screen_code:
+            out["screen_code"] = self.screen_code
+        if self.window_name:
+            out["window_name"] = self.window_name
+        if self.path_indexes:
+            out["path"] = list(self.path_indexes)
+        if self.accessible_path:
+            out["accessible_path"] = list(self.accessible_path)
+        if self.steps:
+            out["steps"] = [s.to_dict() for s in self.steps]
+        if self.x_ratio != 0.5:
+            out["x_ratio"] = self.x_ratio
+        if self.y_ratio != 0.5:
+            out["y_ratio"] = self.y_ratio
+        if self.popup_check_index >= 0:
+            out["popup_check_index"] = self.popup_check_index
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "Locator":
+        return cls(
+            scope=str(data.get("scope", "subwindow" if (data.get("screen_code") or data.get("window_name")) else "root")),
+            screen_code=str(data.get("screen_code", "")),
+            window_name=str(data.get("window_name", "")),
+            popup=bool(data.get("popup", False)),
+            path_indexes=[int(x) for x in data.get("path", [])],
+            accessible_path=[int(x) for x in data.get("accessible_path", [])],
+            steps=[SearchStep.from_dict(s) for s in data.get("steps", [])],
+            timeout_ms=int(data.get("timeout_ms", 10000)),
+            x_ratio=float(data.get("x_ratio", 0.5)),
+            y_ratio=float(data.get("y_ratio", 0.5)),
+            popup_check_index=int(data.get("popup_check_index", -1)),
+        )
+
+
+Selector = Locator
+
+
+# ---- Data Models ----
+
+class Cell(str):
+    column: str = ""
+
+    def __new__(cls, value: str, column: str = "") -> "Cell":
+        obj = super().__new__(cls, value)
+        obj.column = column
+        return obj
+
+
+@dataclass
+class Row:
+    columns: List[str]
+    values: List[str]
+    ordinal: int = -1
+
+
+@dataclass
+class Table:
+    columns: List[str]
+    rows: List[List[str]]
+    ordinals: List[int] = field(default_factory=list)
+    redacted: bool = True
+    truncated: bool = False
+    total_row_count: int = 0
+
+    def to_dicts(self) -> List[Dict[str, str]]:
+        if not self.columns or len(set(self.columns)) != len(self.columns) or "" in self.columns:
+            raise ValueError("Duplicate or empty column names cannot be converted to dict; use .columns and .rows.")
+        return [dict(zip(self.columns, row)) for row in self.rows]
+
+    def to_dataframe(self) -> Any:
+        import pandas  # optional dependency
+        return pandas.DataFrame(self.rows, columns=self.columns or None)
+
+    def column_index(self, column: str, occurrence: int = 0) -> int:
+        matches = [i for i, name in enumerate(self.columns) if name == column]
+        if not matches:
+            raise KeyError(f"Column not found: {column}")
+        if occurrence == 0:
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous duplicate column '{column}'; pass 1-based occurrence.")
+            return matches[0]
+        if occurrence < 1 or occurrence > len(matches):
+            raise IndexError(f"Column '{column}' occurrence {occurrence} out of range (1..{len(matches)})")
+        return matches[occurrence - 1]
+
+    def find_rows(self, column: str, value: str, *, occurrence: int = 0) -> List[Tuple[int, List[str]]]:
+        col_idx = self.column_index(column, occurrence=occurrence)
+        found: List[Tuple[int, List[str]]] = []
+        for idx, row in enumerate(self.rows):
+            if col_idx < len(row) and row[col_idx] == value:
+                ordinal = self.ordinals[idx] if idx < len(self.ordinals) else idx
+                found.append((ordinal, row))
+        return found
+
+    def expected_checks(
+        self,
+        row_index: int,
+        columns: Optional[Sequence[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        row = self.rows[row_index]
+        target_cols = list(columns) if columns is not None else self.columns
+        checks: List[Dict[str, Any]] = []
+        seen_counts: Dict[str, int] = {}
+        for col_name in target_cols:
+            if columns is None:
+                occ = seen_counts.get(col_name, 0) + 1
+                seen_counts[col_name] = occ
+                total_same = sum(1 for c in self.columns if c == col_name)
+                use_occ = occ if total_same > 1 else 0
+            else:
+                use_occ = 0
+            idx = self.column_index(col_name, occurrence=use_occ)
+            checks.append({"column": col_name, "occurrence": use_occ, "value": row[idx]})
+        return checks
+
+
+@dataclass
+class StatusInfo:
+    version: str
+    self_elevated: bool
+    amis_running: bool
+    amis_elevated: bool
+    uipi_ok: bool
+    pending_message_box: bool
+    amis_hwnd: str
+    amis_title: str
+
+
+@dataclass
+class WindowInfo:
+    name: str
+    screen_code: str
+    path: List[int]
+    enabled: bool
+    offscreen: bool
+
+
+@dataclass
+class TableObservation:
+    rows: int
+    first_exists: bool
+    first_value: str
+    redacted: bool
+
+
+def _coerce_selector(selector: Union[Locator, Mapping[str, Any]]) -> Dict[str, Any]:
+    if isinstance(selector, Locator):
+        return selector.to_dict()
+    if isinstance(selector, Mapping):
+        return dict(selector)
+    raise TypeError(f"Expected Locator or dict, got {type(selector).__name__}")
+
+
+def _parse_table(res: Mapping[str, Any]) -> Table:
+    data = res.get("data", {})
+    raw_rows = data.get("rows", [])
+    rows = [list(r.get("cells", [])) for r in raw_rows]
+    ordinals = [int(r.get("ordinal", idx)) for idx, r in enumerate(raw_rows)]
+    return Table(
+        columns=list(data.get("columns", [])),
+        rows=rows,
+        ordinals=ordinals,
+        redacted=bool(res.get("redacted", True)),
+        truncated=bool(data.get("truncated", False)),
+        total_row_count=int(data.get("row_count", len(rows))),
+    )
+
+
+# ---- Session & One-Shot Execution ----
+
+class AmisSession:
+    """Persistent `amis_ctl.exe serve` session over UTF-8 JSON-Lines pipes."""
+
+    def __init__(
+        self,
+        ctl: Union[str, Sequence[str], os.PathLike, None] = None,
+        *,
+        raw_values: bool = False,
+        timeout: float = 30.0,
+    ) -> None:
+        self._ctl = find_ctl(ctl)
+        self.raw_values = raw_values
+        self.default_timeout = timeout
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._lock = threading.Lock()
+        self._next_id = 1
+
+    def start(self) -> "AmisSession":
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self
+            self._proc = subprocess.Popen(
+                self._ctl + ["serve"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+            )
+            return self
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None and proc.stdin is not None:
+                    req = json.dumps({"id": self._next_id, "command": "quit"}, ensure_ascii=False) + "\n"
+                    self._next_id += 1
+                    proc.stdin.write(req)
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+
+    def __enter__(self) -> "AmisSession":
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def request(
+        self,
+        command: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        raw: Optional[bool] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        payload = dict(params or {})
+        use_raw = self.raw_values if raw is None else raw
+        payload.setdefault("redact", not use_raw)
+
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._proc = subprocess.Popen(
+                    self._ctl + ["serve"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                )
+            proc = self._proc
+            assert proc.stdin is not None and proc.stdout is not None
+            req_id = self._next_id
+            self._next_id += 1
+            line = json.dumps({"id": req_id, "command": command, "params": payload}, ensure_ascii=False) + "\n"
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+            effective_timeout = self.default_timeout if timeout is None else timeout
+            result_box: Dict[str, Any] = {}
+            err_box: List[BaseException] = []
+
+            def _read_line() -> None:
+                try:
+                    raw_line = proc.stdout.readline()  # type: ignore[union-attr]
+                    if not raw_line:
+                        err_box.append(ProtocolError("amis_ctl serve closed stdout unexpectedly", code="internal", command=command))
+                        return
+                    result_box["data"] = json.loads(raw_line)
+                except BaseException as exc:
+                    err_box.append(exc)
+
+            reader = threading.Thread(target=_read_line, daemon=True)
+            reader.start()
+            reader.join(effective_timeout)
+            if reader.is_alive():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._proc = None
+                raise TimeoutError(f"amis_ctl serve timed out after {effective_timeout}s on '{command}'", code="timeout", command=command)
+            if err_box:
+                exc = err_box[0]
+                if isinstance(exc, AmisRpaError):
+                    raise exc
+                raise ProtocolError(f"Invalid response from amis_ctl: {exc}", code="internal", command=command)
+            res = result_box["data"]
+
+        if not res.get("ok"):
+            _raise_for_error(command, res.get("error", {}))
+        return res
+
+    # ---- High-level Methods ----
+
+    def status(self) -> StatusInfo:
+        d = self.request("status")["data"]
+        return StatusInfo(
+            version=str(d.get("version", "")),
+            self_elevated=bool(d.get("self_elevated", False)),
+            amis_running=bool(d.get("amis_running", False)),
+            amis_elevated=bool(d.get("amis_elevated", False)),
+            uipi_ok=bool(d.get("uipi_ok", True)),
+            pending_message_box=bool(d.get("pending_message_box", False)),
+            amis_hwnd=str(d.get("amis_hwnd", "")),
+            amis_title=str(d.get("amis_title", "")),
+        )
+
+    def windows(self) -> List[WindowInfo]:
+        d = self.request("windows")["data"]
+        return [
+            WindowInfo(
+                name=str(w.get("name", "")),
+                screen_code=str(w.get("screen_code", "")),
+                path=[int(x) for x in w.get("path", [])],
+                enabled=bool(w.get("enabled", False)),
+                offscreen=bool(w.get("offscreen", True)),
+            )
+            for w in d.get("windows", [])
+        ]
+
+    def tree(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        tree_kind: str = "uia",
+        max_depth: int = 3,
+        max_nodes: int = 200,
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self.request(
+            "tree",
+            {
+                "selector": _coerce_selector(selector),
+                "tree": tree_kind,
+                "max_depth": max_depth,
+                "max_nodes": max_nodes,
+            },
+            raw=raw,
+        )["data"]
+
+    def find(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        limit: int = 20,
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self.request(
+            "find",
+            {"selector": _coerce_selector(selector), "limit": limit},
+            raw=raw,
+        )["data"]
+
+    def read(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        prop: str = "both",
+        timeout_ms: int = 5000,
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return self.request(
+            "read",
+            {"selector": _coerce_selector(selector), "property": prop, "timeout_ms": timeout_ms},
+            raw=raw,
+        )["data"]
+
+    def table_read(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        timeout_ms: int = 60000,
+        max_rows: int = 0,
+        raw: Optional[bool] = None,
+    ) -> Table:
+        params: Dict[str, Any] = {
+            "selector": _coerce_selector(selector),
+            "timeout_ms": timeout_ms,
+        }
+        if max_rows > 0:
+            params["max_rows"] = max_rows
+        res = self.request("table-read", params, raw=raw, timeout=max(self.default_timeout, timeout_ms / 1000.0 + 10.0))
+        return _parse_table(res)
+
+    def table_observe(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        flags: Sequence[str] = ("row_count", "first_row", "row_exists"),
+        timeout_ms: int = 5000,
+        raw: Optional[bool] = None,
+    ) -> TableObservation:
+        res = self.request(
+            "table-observe",
+            {"selector": _coerce_selector(selector), "flags": list(flags), "timeout_ms": timeout_ms},
+            raw=raw,
+        )
+        d = res["data"]
+        return TableObservation(
+            rows=int(d.get("rows", 0)),
+            first_exists=bool(d.get("first_exists", False)),
+            first_value=str(d.get("first_value", "")),
+            redacted=bool(res.get("redacted", True)),
+        )
+
+    def wait_table_change(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        before: Optional[TableObservation] = None,
+        timeout: float = 10.0,
+        poll_interval: float = 0.25,
+        allow_empty: bool = False,
+    ) -> TableObservation:
+        deadline = time.monotonic() + timeout
+        last_obs: Optional[TableObservation] = None
+        while time.monotonic() < deadline:
+            obs = self.table_observe(selector, raw=True)
+            last_obs = obs
+            if before is None:
+                if obs.first_exists or (allow_empty and obs.rows == 0):
+                    return obs
+            else:
+                if obs.rows != before.rows or obs.first_value != before.first_value:
+                    if obs.rows > 0 or allow_empty:
+                        return obs
+            time.sleep(poll_interval)
+        if allow_empty and last_obs is not None and last_obs.rows == 0:
+            return last_obs
+        raise TimeoutError(f"Table did not change within {timeout}s", code="timeout", command="wait_table_change")
+
+    def popups(
+        self,
+        *,
+        screen_code: str = "",
+        window_name: str = "",
+        max_depth: int = 3,
+        max_nodes: int = 200,
+        raw: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"max_depth": max_depth, "max_nodes": max_nodes}
+        if screen_code:
+            params["screen_code"] = screen_code
+        if window_name:
+            params["window_name"] = window_name
+        return self.request("popups", params, raw=raw)["data"]
+
+    def open_window(self, screen_code: str, *, timeout_ms: int = 15000) -> Dict[str, Any]:
+        return self.request("open-window", {"screen_code": screen_code, "timeout_ms": timeout_ms})["data"]
+
+    def click(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        mode: str = "auto",
+        toolbar_button: str = "",
+        timeout_ms: int = 15000,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "selector": _coerce_selector(selector),
+            "mode": mode,
+            "timeout_ms": timeout_ms,
+            "allow_message_box": allow_message_box,
+        }
+        if toolbar_button:
+            params["toolbar_button"] = toolbar_button
+        return self.request("click", params)["data"]
+
+    def input(
+        self,
+        selector: Optional[Union[Locator, Mapping[str, Any]]] = None,
+        *,
+        text: Optional[str] = None,
+        keys: Optional[Sequence[str]] = None,
+        replace: bool = True,
+        paste: bool = False,
+        key_delay_ms: int = 30,
+        timeout_ms: int = 15000,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "replace": replace,
+            "paste": paste,
+            "key_delay_ms": key_delay_ms,
+            "timeout_ms": timeout_ms,
+            "allow_message_box": allow_message_box,
+        }
+        if selector is not None:
+            params["selector"] = _coerce_selector(selector)
+        if text is not None:
+            params["text"] = text
+        if keys is not None:
+            params["keys"] = list(keys)
+        return self.request("input", params)["data"]
+
+    def dropdown(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        indexes: Union[int, Sequence[int]],
+        *,
+        mode: Optional[str] = None,
+        select_key: Optional[str] = None,
+        confirm_key: str = "enter",
+        open_delay_ms: int = 100,
+        key_delay_ms: int = 10,
+        confirm_delay_ms: int = 100,
+        timeout_ms: int = 100000,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        idx_list = [indexes] if isinstance(indexes, int) else list(indexes)
+        params: Dict[str, Any] = {
+            "selector": _coerce_selector(selector),
+            "indexes": idx_list,
+            "confirm_key": confirm_key,
+            "open_delay_ms": open_delay_ms,
+            "key_delay_ms": key_delay_ms,
+            "confirm_delay_ms": confirm_delay_ms,
+            "timeout_ms": timeout_ms,
+            "allow_message_box": allow_message_box,
+        }
+        if mode is not None:
+            params["mode"] = mode
+        if select_key is not None:
+            params["select_key"] = select_key
+        return self.request("dropdown", params)["data"]
+
+    def popup_check(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        item_name: str,
+        *,
+        state: str = "check",
+        list_path: Optional[Sequence[int]] = None,
+        popup_check_index: int = -1,
+        timeout_ms: int = 15000,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "selector": _coerce_selector(selector),
+            "item_name": item_name,
+            "state": state,
+            "popup_check_index": popup_check_index,
+            "timeout_ms": timeout_ms,
+            "allow_message_box": allow_message_box,
+        }
+        if list_path is not None:
+            params["list_path"] = list(list_path)
+        return self.request("popup-check", params)["data"]
+
+    def popup_row(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        value: str,
+        *,
+        row_index: int = -1,
+        confirm_delay_ms: int = 200,
+        timeout_ms: int = 15000,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        return self.request(
+            "popup-row",
+            {
+                "selector": _coerce_selector(selector),
+                "value": value,
+                "row_index": row_index,
+                "confirm_delay_ms": confirm_delay_ms,
+                "timeout_ms": timeout_ms,
+                "allow_message_box": allow_message_box,
+            },
+        )["data"]
+
+    def table_click_row(
+        self,
+        selector: Union[Locator, Mapping[str, Any]],
+        ordinal: int,
+        expected: Sequence[Mapping[str, Any]],
+        *,
+        allow_message_box: bool = False,
+    ) -> Dict[str, Any]:
+        return self.request(
+            "table-click-row",
+            {
+                "selector": _coerce_selector(selector),
+                "ordinal": ordinal,
+                "expected": [dict(e) for e in expected],
+                "allow_message_box": allow_message_box,
+            },
+        )["data"]
+
+
+def run_once(
+    command: str,
+    params: Optional[Mapping[str, Any]] = None,
+    *,
+    ctl: Union[str, Sequence[str], os.PathLike, None] = None,
+    raw_values: bool = False,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    cmd = find_ctl(ctl)
+    payload = dict(params or {})
+    payload.setdefault("redact", not raw_values)
+    args = cmd + [command, "--compact", "--json", json.dumps(payload, ensure_ascii=False)]
+    proc = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+    )
+    out = proc.stdout.strip()
+    if not out:
+        raise ProtocolError(
+            f"amis_ctl exited ({proc.returncode}) with no output: {proc.stderr.strip()}",
+            code="internal",
+            command=command,
+        )
+    try:
+        res = json.loads(out)
+    except ValueError as exc:
+        raise ProtocolError(f"Invalid JSON from amis_ctl: {exc}", code="internal", command=command) from exc
+    if not res.get("ok"):
+        _raise_for_error(command, res.get("error", {}))
+    return res
+
+
+def status(*, ctl: Any = None) -> StatusInfo:
+    d = run_once("status", {}, ctl=ctl)["data"]
+    return StatusInfo(
+        version=str(d.get("version", "")),
+        self_elevated=bool(d.get("self_elevated", False)),
+        amis_running=bool(d.get("amis_running", False)),
+        amis_elevated=bool(d.get("amis_elevated", False)),
+        uipi_ok=bool(d.get("uipi_ok", True)),
+        pending_message_box=bool(d.get("pending_message_box", False)),
+        amis_hwnd=str(d.get("amis_hwnd", "")),
+        amis_title=str(d.get("amis_title", "")),
+    )
+
+
+def windows(*, ctl: Any = None) -> List[WindowInfo]:
+    d = run_once("windows", {}, ctl=ctl)["data"]
+    return [
+        WindowInfo(
+            name=str(w.get("name", "")),
+            screen_code=str(w.get("screen_code", "")),
+            path=[int(x) for x in w.get("path", [])],
+            enabled=bool(w.get("enabled", False)),
+            offscreen=bool(w.get("offscreen", True)),
+        )
+        for w in d.get("windows", [])
+    ]
+
+
+def tree(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    tree_kind: str = "uia",
+    max_depth: int = 3,
+    max_nodes: int = 200,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    return run_once(
+        "tree",
+        {"selector": _coerce_selector(selector), "tree": tree_kind, "max_depth": max_depth, "max_nodes": max_nodes},
+        ctl=ctl,
+        raw_values=raw_values,
+    )["data"]
+
+
+def find(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    limit: int = 20,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    return run_once(
+        "find",
+        {"selector": _coerce_selector(selector), "limit": limit},
+        ctl=ctl,
+        raw_values=raw_values,
+    )["data"]
+
+
+def read(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    prop: str = "both",
+    timeout_ms: int = 5000,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    return run_once(
+        "read",
+        {"selector": _coerce_selector(selector), "property": prop, "timeout_ms": timeout_ms},
+        ctl=ctl,
+        raw_values=raw_values,
+    )["data"]
+
+
+def table_read(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    timeout_ms: int = 60000,
+    max_rows: int = 0,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Table:
+    params: Dict[str, Any] = {"selector": _coerce_selector(selector), "timeout_ms": timeout_ms}
+    if max_rows > 0:
+        params["max_rows"] = max_rows
+    res = run_once("table-read", params, ctl=ctl, raw_values=raw_values, timeout=max(30.0, timeout_ms / 1000.0 + 10.0))
+    return _parse_table(res)
+
+
+def table_observe(
+    selector: Union[Locator, Mapping[str, Any]],
+    *,
+    flags: Sequence[str] = ("row_count", "first_row", "row_exists"),
+    timeout_ms: int = 5000,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> TableObservation:
+    res = run_once(
+        "table-observe",
+        {"selector": _coerce_selector(selector), "flags": list(flags), "timeout_ms": timeout_ms},
+        ctl=ctl,
+        raw_values=raw_values,
+    )
+    d = res["data"]
+    return TableObservation(
+        rows=int(d.get("rows", 0)),
+        first_exists=bool(d.get("first_exists", False)),
+        first_value=str(d.get("first_value", "")),
+        redacted=bool(res.get("redacted", True)),
+    )
+
+
+def popups(
+    *,
+    screen_code: str = "",
+    window_name: str = "",
+    max_depth: int = 3,
+    max_nodes: int = 200,
+    raw_values: bool = False,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {"max_depth": max_depth, "max_nodes": max_nodes}
+    if screen_code:
+        params["screen_code"] = screen_code
+    if window_name:
+        params["window_name"] = window_name
+    return run_once("popups", params, ctl=ctl, raw_values=raw_values)["data"]
+
+
+# ---- Local Recipe & Locator Store (~/.amis_rpa/local/) ----
+
+_RRN_RE = re.compile(r"""["']\d{6}-?\d{7}["']""")
+_PATIENT_ID_LITERAL_RE = re.compile(r"""(?:ptid|patient_id|pid|등록번호|환자번호)\s*=\s*["']\d{6,12}["']""", re.IGNORECASE)
+_BARE_LONG_DIGITS_RE = re.compile(r"""["']\d{8,13}["']""")
+
+
+def check_no_phi_literals(code: str) -> List[str]:
+    """Static check rejecting obvious hardcoded RRN/patient IDs inside reusable recipes."""
+    issues: List[str] = []
+    if _RRN_RE.search(code):
+        issues.append("Detected RRN-like literal (6+7 digits). Parameterize inputs instead.")
+    if _PATIENT_ID_LITERAL_RE.search(code):
+        issues.append("Detected hardcoded patient ID default/assignment. Pass patient ID via CLI/args.")
+    if _BARE_LONG_DIGITS_RE.search(code):
+        issues.append("Detected suspicious 8-13 digit string literal; ensure it is not a hardcoded patient/specimen ID.")
+    return issues
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_name(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", name):
+        raise ValueError(f"Invalid identifier name: {name!r}")
+    return name
+
+
+class RecipeStore:
+    """Manages reusable verified AMIS locators and parameterized scripts in ~/.amis_rpa/local/."""
+
+    def __init__(self, root: Union[str, os.PathLike, None] = None) -> None:
+        env_dir = os.environ.get("AMIS_RPA_LOCAL_DIR")
+        base = Path(root) if root is not None else (Path(env_dir) if env_dir else (Path.home() / ".amis_rpa" / "local"))
+        self.root = base
+        self.locators_dir = base / "locators"
+        self.recipes_dir = base / "recipes"
+        self.scratch_dir = base / "scratch"
+        self.index_path = self.recipes_dir / "index.json"
+
+    def ensure_dirs(self) -> None:
+        self.locators_dir.mkdir(parents=True, exist_ok=True)
+        self.recipes_dir.mkdir(parents=True, exist_ok=True)
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    # -- Locators --
+
+    def _locator_file(self, screen_code: str) -> Path:
+        return self.locators_dir / f"{_safe_name(screen_code)}.json"
+
+    def save_locator(
+        self,
+        screen_code: str,
+        name: str,
+        selector: Union[Locator, Mapping[str, Any]],
+        *,
+        note: str = "",
+        verified_at: Optional[str] = None,
+    ) -> Path:
+        self.ensure_dirs()
+        _safe_name(name)
+        path = self._locator_file(screen_code)
+        data: Dict[str, Any] = {"screen_code": screen_code, "locators": {}}
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+        data.setdefault("locators", {})[name] = {
+            "selector": _coerce_selector(selector),
+            "note": note,
+            "verified_at": verified_at or _now_iso(),
+        }
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def load_locator(self, screen_code: str, name: str) -> Locator:
+        path = self._locator_file(screen_code)
+        if not path.is_file():
+            raise FileNotFoundError(f"No locators saved for screen {screen_code}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entry = data.get("locators", {}).get(name)
+        if not entry:
+            raise KeyError(f"Locator '{name}' not found under screen {screen_code}")
+        return Locator.from_dict(entry["selector"])
+
+    def list_locators(self, screen_code: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        if not self.locators_dir.is_dir():
+            return {}
+        files = [self._locator_file(screen_code)] if screen_code else sorted(self.locators_dir.glob("*.json"))
+        result: Dict[str, Dict[str, Any]] = {}
+        for f in files:
+            if not f.is_file():
+                continue
+            payload = json.loads(f.read_text(encoding="utf-8"))
+            code = payload.get("screen_code", f.stem)
+            result[code] = payload.get("locators", {})
+        return result
+
+    # -- Recipes --
+
+    def _load_index(self) -> Dict[str, Any]:
+        if not self.index_path.is_file():
+            return {"version": 1, "recipes": {}}
+        return json.loads(self.index_path.read_text(encoding="utf-8"))
+
+    def recipe_path(self, name: str) -> Path:
+        return self.recipes_dir / f"{_safe_name(name)}.py"
+
+    def save_recipe(
+        self,
+        name: str,
+        code: str,
+        *,
+        screen_codes: Sequence[str],
+        read_only: bool,
+        description: str,
+        params: Sequence[str] = (),
+        allow_phi_check: bool = True,
+    ) -> Path:
+        self.ensure_dirs()
+        _safe_name(name)
+        if allow_phi_check:
+            issues = check_no_phi_literals(code)
+            if issues:
+                raise PhiLiteralError(" / ".join(issues), code="phi_literal", command="save_recipe")
+
+        script_path = self.recipe_path(name)
+        script_path.write_text(code, encoding="utf-8")
+
+        idx = self._load_index()
+        idx.setdefault("recipes", {})[name] = {
+            "file": script_path.name,
+            "screen_codes": list(screen_codes),
+            "read_only": bool(read_only),
+            "description": description,
+            "params": list(params),
+            "verified_at": _now_iso(),
+        }
+        self.index_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return script_path
+
+    def load_recipe(self, name: str) -> str:
+        path = self.recipe_path(name)
+        if not path.is_file():
+            raise FileNotFoundError(f"Recipe not found: {name}")
+        return path.read_text(encoding="utf-8")
+
+    def list_recipes(
+        self,
+        *,
+        screen_code: Optional[str] = None,
+        read_only: Optional[bool] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        recipes = self._load_index().get("recipes", {})
+        filtered: Dict[str, Dict[str, Any]] = {}
+        for name, meta in recipes.items():
+            if screen_code and screen_code not in meta.get("screen_codes", []):
+                continue
+            if read_only is not None and bool(meta.get("read_only")) != read_only:
+                continue
+            filtered[name] = meta
+        return filtered
+
+
+# ---- CLI Utility for Agent Cache Inspection ----
+
+def _cli_main(argv: Sequence[str]) -> int:
+    if len(argv) < 2:
+        print("Usage: amis_rpa.py [recipes list | locators list | locators show <screen> <name>]")
+        return 2
+    store = RecipeStore()
+    group = argv[0]
+    action = argv[1]
+    if group == "recipes" and action == "list":
+        screen = None
+        ro = None
+        i = 2
+        while i < len(argv):
+            if argv[i] == "--screen-code" and i + 1 < len(argv):
+                screen = argv[i + 1]
+                i += 2
+            elif argv[i] == "--read-only":
+                ro = True
+                i += 1
+            else:
+                i += 1
+        print(json.dumps(store.list_recipes(screen_code=screen, read_only=ro), ensure_ascii=False, indent=2))
+        return 0
+    if group == "locators" and action == "list":
+        screen = argv[2] if len(argv) > 2 else None
+        print(json.dumps(store.list_locators(screen_code=screen), ensure_ascii=False, indent=2))
+        return 0
+    if group == "locators" and action == "show" and len(argv) >= 4:
+        print(json.dumps(store.load_locator(argv[2], argv[3]).to_dict(), ensure_ascii=False, indent=2))
+        return 0
+    print("Unknown command", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main(sys.argv[1:]))

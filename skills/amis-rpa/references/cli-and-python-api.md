@@ -1,0 +1,83 @@
+# `amis_ctl.exe` CLI & `amis_rpa.py` API 레퍼런스
+
+## 1. Selector / Locator JSON 스키마
+
+모든 대상 지정 명령(`tree`, `find`, `read`, `table-read`, `table-observe`, `click`, `input`, `dropdown`, `popup-*`, `table-click-row`)은 공통 Selector JSON을 사용합니다.
+
+```json
+{
+  "scope": "subwindow",
+  "screen_code": "VSPSSLR200S",
+  "popup": false,
+  "timeout_ms": 10000,
+  "steps": [
+    {"mode": "depth", "tree": "uia", "depth": 1, "condition": {
+      "kind": "and",
+      "children": [
+        {"kind": "match", "subject": "type", "control_type": "PaneControl"},
+        {"kind": "match", "subject": "name", "match": "exact", "value": "aPanelControl1"}
+      ]
+    }},
+    {"mode": "depth", "tree": "uia", "depth": 3, "condition": {
+      "kind": "match", "subject": "type", "control_type": "TableControl"
+    }}
+  ]
+}
+```
+
+- `scope`: `"root"` (AMIS3 최상위) 또는 `"subwindow"` (`screen_code` 또는 `window_name` 지정 시 자동 `"subwindow"`)
+- `path`: 단순 0 기반 UIA 자식 인덱스 배열 (예: `[0, 1, 2]`)
+- `accessible_path`: UIA 앵커 아래 MSAA 자식 인덱스 배열
+- `steps`: `mode: "path" | "depth"`, `tree: "uia" | "msaa"` 혼합 탐색 사슬
+  - `condition.kind`: `"and" | "or" | "match"`
+  - `condition.subject`: `"name" | "value" | "type"`
+  - `condition.match`: `"exact" | "contains" | "starts_with" | "ends_with" | "empty" | "not_empty" | "not_equal" | "not_contains"`
+
+## 2. `amis_ctl.exe` 명령 요약
+
+### 읽기 전용 명령 (기본 `--redact` ON)
+| 명령 | 주요 파라미터 | 반환 데이터 |
+| --- | --- | --- |
+| `status` | — | `self_elevated`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`, `amis_hwnd`, `amis_title` |
+| `windows` | — | 깊이 2 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`) |
+| `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..5000) | 중첩 트리 + `visited`, `truncated` |
+| `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` |
+| `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
+| `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows` | `columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` |
+| `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
+| `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` | `open`, `hwnd`, `confirm_button`, `tree` |
+
+### 상태 변경 명령 (에이전트 실행 시 사용자 확인 필요, `AMessageBox` 감지 시 즉시 중단)
+| 명령 | 주요 파라미터 | 설명 |
+| --- | --- | --- |
+| `open-window` | `screen_code`, `timeout_ms` | `Ctrl+Space` 검색으로 화면 열기/포커스 |
+| `click` | `selector`, `mode` (`auto`\|`invoke`\|`select`\|`focus`\|`toggle`\|`check`\|`uncheck`\|`left`\|`right`\|`middle`\|`double`\|`toolbar`\|`maximize`\|`restore`), `toolbar_button` | 컨트롤 활성화 또는 창/툴바 동작 |
+| `input` | `selector`(선택), `text`, `replace`(true), `paste`(false), `keys`, `key_delay_ms` | `Edit` `ValuePattern` 교체 또는 `SendInput`/붙여넣기 |
+| `dropdown` | `selector`, `indexes`, `mode`, `select_key`, `confirm_key`, 딜레이 옵션 | 패턴 2 콤보박스 키보드 인덱스 선택 |
+| `popup-check` | `selector`, `list_path`, `item_name`, `state` (`check`\|`uncheck`\|`toggle`), `popup_check_index` | 소유 팝업 체크 목록 MSAA 조작 |
+| `popup-row` | `selector`, `value`, `row_index`, `confirm_delay_ms` | 소유 팝업 표 행 MSAA `활성화` + `Enter` + 닫힘 확인 |
+| `table-click-row` | `selector`, `ordinal`, `expected: [{column, occurrence, value}]` | MSAA 순번 + 기대 열 값 일치 검증 후 행 클릭 |
+
+### `serve` 상주 세션 프로토콜
+- 실행: `amis_ctl.exe serve`
+- 요청(UTF-8 한 줄): `{"id": 1, "command": "status", "params": {"redact": true}}`
+- 종료: `{"id": 2, "command": "quit"}`
+- 응답(UTF-8 한 줄): `{"id": 1, "ok": true, "command": "status", "redacted": true, "data": {...}, "warnings": []}`
+
+## 3. 표준 에러 코드 및 Python 예외
+| `error.code` | 종료 코드 | `amis_rpa` 예외 | 의미 |
+| --- | --- | --- | --- |
+| `usage` / `internal` | 2 / 1 | `ProtocolError` | 인수·JSON 형식 오류 또는 내부 오류 |
+| `access_denied` | 6 | `AccessDeniedError` | AMIS가 관리자 권한인데 호출자가 일반 권한(UIPI) |
+| `amis_not_running` | 1 | `AmisNotRunningError` | 실행 중인 AMIS 창 없음 |
+| `unexpected_message_box` | 1 | `UnexpectedMessageBoxError` | 예상치 못한 `AMessageBox`가 열려 있어 중단 |
+| `ambiguous_target` | 1 | `AmbiguousTargetError` | 후보가 2개 이상(유일성 위반) |
+| `target_not_found` | 1 | `TargetNotFoundError` | 기준 화면·경로·컨트롤 없음 |
+| `action_failed` | 1 | `ActionFailedError` | 패턴/동작/검증 실패 |
+| `timeout` | 1 | `TimeoutError` | 제한시간 초과 |
+
+## 4. Python `amis_rpa.py` 주요 클래스
+- `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
+- `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`)
+- `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
+- `RecipeStore()` (`~/.amis_rpa/local/` 관리)
