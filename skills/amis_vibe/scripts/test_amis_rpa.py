@@ -102,6 +102,34 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
             items = [item, item] if multi else [item]
             reply({"id": rid, "ok": True, "command": cmd, "redacted": params.get("redact", True),
                    "data": {"cancelled": False, "multi": multi, "count": len(items), "item": item, "items": items}, "warnings": []})
+        elif cmd == "tree":
+            sel = params.get("selector", {})
+            if sel.get("screen_code") == "VQUERY01S":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "tree": "uia", "max_depth": 12, "max_nodes": 600, "prune_tables": True,
+                    "tables_pruned": 2, "visited": 5, "truncated": False,
+                    "root": {
+                        "path": [], "control_type": "Window", "name": "결과입력[VQUERY01S]",
+                        "children": [
+                            {
+                                "path": [0, 1], "control_type": "Table", "name": "검사표",
+                                "table_pruned": True,
+                                "pattern": {"id": "table_grid", "recommended_commands": ["table-query", "table-read", "table-observe"]},
+                                "table_summary": {"is_amis_table": True, "row_count": 3, "columns": ["등록번호", "환자명", "검사코드", "D"]},
+                                "children": [],
+                            },
+                            {
+                                "path": [0, 2], "control_type": "Table", "name": "단순표",
+                                "table_pruned": True,
+                                "pattern": {"id": "generic_control"},
+                                "table_summary": {"is_amis_table": False, "columns": []},
+                                "children": [],
+                            },
+                        ],
+                    },
+                }, "warnings": []})
+            else:
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": params.get("redact", True), "data": {"echo": params}, "warnings": []})
         elif cmd == "highlight":
             reply({"id": rid, "ok": True, "command": cmd, "redacted": True,
                    "data": {"shown": len(params.get("items", [])), "duration_ms": params.get("duration_ms", 60000), "items": params.get("items", [])}, "warnings": []})
@@ -445,6 +473,20 @@ class AmisRpaTests(unittest.TestCase):
         self.assertIn("AC0089", md)
         csv_out = amis_rpa._format_table_query_cli(res, "csv")
         self.assertIn("AC0093,Y", csv_out)
+
+    def test_tree_extract_and_read_screen_tables(self) -> None:
+        with amis_rpa.AmisSession(self.ctl, use_bridge=False) as amis:
+            t_data = amis.tree(amis_rpa.Locator.screen("VQUERY01S"), max_depth=12, max_nodes=600)
+            extracted = amis_rpa.extract_amis_tables_from_tree(t_data)
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0]["path"], [0, 1])
+            self.assertEqual(extracted[0]["columns"], ["등록번호", "환자명", "검사코드", "D"])
+
+            tables = amis.read_screen_tables("VQUERY01S", unredact_columns=["검사코드", "D"])
+            self.assertEqual(len(tables), 1)
+            self.assertEqual(tables[0]["path"], [0, 1])
+            tbl = tables[0]["table"]
+            self.assertEqual(tbl.query(where=["D=Y"], select=["검사코드"]).rows, [["AC0089"], ["AC0093"]])
 
 
 if __name__ == "__main__":

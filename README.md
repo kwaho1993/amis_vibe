@@ -46,7 +46,7 @@ with AmisSession(raw_values=True) as amis:
 
 ## 핵심 안전장치
 
-1. **환자정보(PHI) 보호 기본 ON & 1회 표 조회(`table-query`)**: 전체 탐색은 셀/입력값을 `[REDACTED len=N shape=...]`로 마스킹합니다. 조건별 표 조회가 필요할 때는 `amis_rpa.py table-query --where "D=Y" --select "검사코드,D"` (또는 `amis_ctl.exe table-read --unredact-columns`)로 표를 한 번에 읽어 필터링하며, `환자명`·`등록번호`·주민번호 패턴은 자동 차단합니다.
+1. **환자정보(PHI) 보호 기본 ON & 표 생략 트리·1회 표 조회(`table-query`)**: `tree` 탐색(`max_depth<=12`, `max_nodes<=600`)은 `TableControl` 하위를 자동 생략하고 `pattern`·열 요약만 추출하며, 조건별 표 조회가 필요할 때는 `amis_rpa.py table-query --where "D=Y" --select "검사코드,D"` (또는 `amis_ctl.exe table-read --unredact-columns`)로 표를 한 번에 읽어 필터링합니다(`환자명`·`등록번호`·주민번호 패턴은 자동 차단).
 2. **예상치 못한 팝업·모호한 대상 즉시 중단**: `AMessageBox`가 열려 있거나 탐색 후보가 2개 이상이면 임의로 선택하지 않고 즉시 오류(`unexpected_message_box`, `ambiguous_target`)로 중단합니다.
 3. **상태 변경 전 확인 및 로컬 캐시 재사용**: 조회/탐색은 자유롭게 실행하고, 클릭·입력 등 화면 상태 변경은 사용자 확인 후 실행합니다. 검증된 경로와 파라미터화된 레시피는 `~/.amis_rpa/local/`에 저장해 재사용합니다.
 4. **시각적 양방향 협업 & 자동 패턴 판정 (`interact` / `pick` / `highlight`)**:

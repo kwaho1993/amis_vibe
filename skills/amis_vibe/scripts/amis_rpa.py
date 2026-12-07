@@ -34,6 +34,7 @@ __all__ = [
     "BridgeClient",
     "RecipeStore",
     "check_no_phi_literals",
+    "extract_amis_tables_from_tree",
     "is_phi_column",
     "parse_where_expr",
     "run_once",
@@ -975,6 +976,7 @@ class AmisSession:
         tree_kind: str = "uia",
         max_depth: int = 3,
         max_nodes: int = 200,
+        prune_tables: bool = True,
         raw: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return self.request(
@@ -984,9 +986,43 @@ class AmisSession:
                 "tree": tree_kind,
                 "max_depth": max_depth,
                 "max_nodes": max_nodes,
+                "prune_tables": prune_tables,
             },
             raw=raw,
         )["data"]
+
+    def read_screen_tables(
+        self,
+        screen_code: str,
+        *,
+        max_depth: int = 12,
+        max_nodes: int = 600,
+        unredact_columns: Union[str, Sequence[str], None] = None,
+        raw: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Scan screen tree once (pruning table subtrees) and fast-read every detected AMIS table."""
+        t_data = self.tree(
+            Locator.screen(screen_code),
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            prune_tables=True,
+        )
+        found = extract_amis_tables_from_tree(t_data)
+        results: List[Dict[str, Any]] = []
+        for entry in found:
+            loc = Locator.screen(screen_code).path(*entry["path"])
+            tbl = self.table_read(loc, unredact_columns=unredact_columns, raw=raw)
+            results.append(
+                {
+                    "path": entry["path"],
+                    "name": entry["name"],
+                    "columns": list(tbl.columns),
+                    "row_count": tbl.total_row_count,
+                    "pattern": entry.get("pattern"),
+                    "table": tbl,
+                }
+            )
+        return results
 
     def find(
         self,
@@ -1392,18 +1428,52 @@ def windows(*, ctl: Any = None) -> List[WindowInfo]:
     ]
 
 
+def extract_amis_tables_from_tree(tree_data: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Collect pruned/annotated AMIS tables (is_amis_table=True) from a `tree` response."""
+    root = tree_data.get("root") if "root" in tree_data else tree_data
+    found: List[Dict[str, Any]] = []
+
+    def _walk(node: Any) -> None:
+        if not isinstance(node, Mapping):
+            return
+        summary = node.get("table_summary")
+        if isinstance(summary, Mapping) and summary.get("is_amis_table") is True:
+            found.append(
+                {
+                    "path": [int(x) for x in node.get("path", [])],
+                    "name": str(node.get("name", "")),
+                    "columns": list(summary.get("columns", [])),
+                    "row_count": summary.get("row_count"),
+                    "pattern": node.get("pattern"),
+                    "table_summary": dict(summary),
+                }
+            )
+        for ch in node.get("children", []) or []:
+            _walk(ch)
+
+    _walk(root)
+    return found
+
+
 def tree(
     selector: Union[Locator, Mapping[str, Any]],
     *,
     tree_kind: str = "uia",
     max_depth: int = 3,
     max_nodes: int = 200,
+    prune_tables: bool = True,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Dict[str, Any]:
     return run_once(
         "tree",
-        {"selector": _coerce_selector(selector), "tree": tree_kind, "max_depth": max_depth, "max_nodes": max_nodes},
+        {
+            "selector": _coerce_selector(selector),
+            "tree": tree_kind,
+            "max_depth": max_depth,
+            "max_nodes": max_nodes,
+            "prune_tables": prune_tables,
+        },
         ctl=ctl,
         raw_values=raw_values,
     )["data"]

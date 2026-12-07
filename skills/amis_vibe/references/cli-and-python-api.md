@@ -40,12 +40,12 @@
 | --- | --- | --- |
 | `status` | — | `self_elevated`, `desktop`, `desktop_is_default`, `amis_process_running`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`(`null` 가능), `amis_hwnd`, `amis_title` |
 | `windows` | — | 깊이 2 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`) |
-| `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..5000) | 중첩 트리 + `visited`, `truncated` |
+| `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..600), `prune_tables` (true) | 중첩 트리 (`Table` 하위 생략 시 `table_pruned`, `pattern`, `table_summary` 첨부) + `tables_pruned`, `visited`, `truncated` |
 | `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` (각 샘플에 `pattern` 판정 첨부) |
 | `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
 | `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows`, `columns`, `unredact_columns` | `columns`, `all_columns`, `unredacted_columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` (PHI 열·주민번호 패턴은 `unredact_columns`에서도 자동 차단) |
 | `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
-| `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` | `open`, `hwnd`, `confirm_button`, `tree` |
+| `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` (1..600), `prune_tables` (true) | `open`, `hwnd`, `confirm_button`, `tree` |
 | `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds`, `pattern` (`items` 배열) |
 | `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
 | `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
@@ -98,4 +98,5 @@
   - `python amis_rpa.py stop` (긴급중지 트리거)
 - `Table.query(where=..., select=..., limit=0)`, `Table.to_dicts()`, `Table.to_dataframe()`, `Table.find_rows(col, val)`, `Table.expected_checks(row_idx)`
 - `table_query(...)` / `AmisSession.table_query(...)` (단일 호출 필터 결과 반환)
+- `extract_amis_tables_from_tree(tree_data)` / `AmisSession.read_screen_tables(screen_code, ...)` (`tree`에서 판정된 AMIS 표만 `Table`/DataFrame으로 일괄 읽기)
 - `RecipeStore()` (`~/.amis_rpa/local/` 관리)

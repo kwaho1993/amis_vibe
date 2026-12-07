@@ -48,10 +48,19 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
 - **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
 
 ### Step 3: 구조 탐색 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
-- **부분 트리 조회** (`--redact` 유지):
+- **부분 트리 조회 (`tree`, 표 하위 자동 생략)**:
   ```bash
-  "<skill_dir>/scripts/bin/amis_ctl.exe" tree --screen-code VSPSSLR200S --max-depth 3 --max-nodes 150
+  "<skill_dir>/scripts/bin/amis_ctl.exe" tree --screen-code VSPSSLR200S --max-depth 12 --max-nodes 600
   ```
+  `tree`는 기본 `prune_tables=true`로 `TableControl` 하위의 행·셀 UIA 스캔을 자동 생략(`table_pruned: true`)해 지연/컨텍스트 폭증을 막고, 대신 해당 표 노드에 `pattern` 판정과 **`table_summary` (`is_amis_table`, `columns`, `row_count`)** 를 즉시 첨부합니다(`max_depth <= 12`, `max_nodes <= 600`).
+- **미들웨어 UI 호출 트리거 기준표 (채팅 대신 언제 툴바를 띄울지)**:
+  | 상황 (트리거 조건) | 호출 모드 | 판단 기준 |
+  | --- | --- | --- |
+  | 후보 2개 이상 (`ambiguous_target`) | `interact --mode choice` | 표/버튼 후보가 2개 이상이면 색상별 테두리 + 버튼으로 즉시 질문 (임의 추측 금지) |
+  | 상태 변경 승인 필요 | `interact --mode choice` | 클릭·입력·저장·전송 실행 전 대상 테두리 + `[이번만 승인 / 이 화면 허용 / 거절]` |
+  | 지칭 불명확 / 1~2회 탐색 실패 | `interact --mode pick` | *"저 옆 칸"*, *"아래 표"* 등 명칭이 모호하거나 `tree`/`find` 1~2회 안에 유일 대상이 안 잡히면 더 헤매지 말고 즉시 `pick` |
+  | 2단계 이상 팝업·화면 전환 흐름 | `interact --mode sequence` | 탭·드롭다운·팝업·조회 등 다단계 흐름이나 복합 조건은 `실행하며 녹화` + `추가 설명`으로 전달받기 |
+  | 유일 특정 읽기 요청 / 허용 범위 내 | 미들웨어 없이 바로 실행 | 화면·표·열이 1개로 명확하면 즉시 `table-query` 또는 `read_screen_tables()` 실행 |
 - **플로팅 미들웨어 UI로 질문·승인·요소/시퀀스 전달받기 (`amis_rpa.py interact`)**:
   사용자의 AMIS 요청이 모호하거나 후보가 여러 개이거나 상태 변경 승인이 필요하면, 채팅으로 길게 타이핑하게 하지 말고 플로팅 툴바 UI를 띄워 마우스 클릭과 짧은 추가 설명으로 답을 받으세요(미실행 시 자동 기동, `desktop_is_default: false` 등 격리 환경이면 채팅 질문으로 폴백).
   - **선택지 고르기 / 동작 승인 (`choice`)**: 후보 `selector`에 색상 테두리(`빨강`/`파랑`/`초록`...)를 띄우고 툴바 버튼(`[조회]`, `[이번만 승인]`, `[직접 요소 찍기]`) + `추가 설명`을 받습니다.
@@ -71,7 +80,7 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
     ```bash
     python "<skill_dir>/scripts/amis_rpa.py" table-query --screen-code VSPSSLR200S --where "D=Y" --select "검사코드,D"
     ```
-    (화면 내 표가 여러 개면 `ambiguous_target`으로 중단되므로 `--locator <화면> <표이름>` 또는 `--selector-json`으로 특정 표를 지정하세요. Python 코드에서는 `table.query(where=..., select=...)` / `table.to_dataframe()`을 사용합니다.)
+    (화면 내 표가 여러 개면 `ambiguous_target`으로 중단되므로 `--locator <화면> <표이름>` 또는 `--selector-json`으로 특정 표를 지정하세요. Python 코드에서는 `amis.read_screen_tables(code)`로 화면 내 모든 AMIS 표를 `Table`/DataFrame으로 한 번에 읽거나 `table.query(where=..., select=...)` / `table.to_dataframe()`을 사용합니다.)
   - 드롭다운·소유 WinForms 팝업은 [popups-and-dropdowns.md](./references/popups-and-dropdowns.md)의 3패턴 규칙을 따르세요(소유 팝업 조작 시 부모 화면으로 포커스 이동 금지).
 
 ### Step 4: Python 앱/스크립트 작성 또는 실행
