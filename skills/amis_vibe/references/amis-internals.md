@@ -19,9 +19,9 @@ AMIS3(WinForms + MSAA 프록시 기반)를 UI Automation으로 안정적으로 �
 - 데이터 행 선택, 라디오 버튼, 분할 패널 등 화면 상태에 따라 중간 형제 인덱스가 밀릴 수 있습니다.
 - `PaneControl` 중 이름이 `aPanelControl{숫자}`인 컨테이너와 `TableControl` 아래 `CustomControl` 중 이름이 정확히 `데이터 패널`인 요소는 **직계 부모 아래 UIA Type+Name 완전 일치(Depth 1)** 앵커로 잡으면 순번 밀림에 매우 강합니다.
 
-## 4. UIPI 권한 (관리자 권한 필수)
-- AMIS3가 관리자 권한(Elevated)으로 실행 중이면 `amis_ctl.exe` 및 호출 Python 프로세스도 **관리자 권한**이어야 UIA 접근과 `SendInput` 키/마우스 입력이 동작합니다.
-- 일반 권한에서 접근하면 `access_denied`(종료 코드 6)로 차단됩니다.
+## 4. UIPI 권한 (관리자 권한) 및 데스크톱 격리
+- AMIS3가 관리자 권한(Elevated)으로 실행 중이면 `amis_ctl.exe` 및 호출 Python 프로세스도 **관리자 권한**이어야 UIA 접근과 `SendInput` 키/마우스 입력이 동작합니다. 일반 권한에서 접근하면 `access_denied`(종료 코드 6)로 차단됩니다.
+- **샌드박스 데스크톱 격리 주의**: 에이전트가 Windows 샌드박스(예: `WinSta0\exebox-...`) 안에서 명령을 실행하면 `WinSta0\Default`에 있는 실제 AMIS3 창이 `EnumWindows` / UIA에 전혀 보이지 않습니다(`amis_ctl status`에서 `desktop_is_default: false`, `amis_process_running: true`, `amis_running: false`로 진단됨). 이 경우 샌드박스 밖의 호스트 관리자 권한 환경에서 실행해야 합니다.
 - 참고: `WindowInteractionState == 0`을 "다른 마스크에 있음"으로 오해석하지 마세요. 창 열기는 `Ctrl+Space` → `globalSearchPanelControl`의 세 번째 `EditControl`에 화면코드 입력 + `Enter` 흐름을 사용합니다.
 
 ## 5. `AMessageBox` 처리 규칙

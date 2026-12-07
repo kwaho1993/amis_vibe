@@ -9,7 +9,7 @@ import argparse
 from pathlib import Path
 import sys
 
-# Allow importing amis_rpa from skills/amis-rpa/scripts when run directly
+# Allow importing amis_rpa from skills/amis_vibe/scripts when run directly
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -39,8 +39,11 @@ def main() -> int:
         # Never print or log raw patient/result values to stdout or files!
         with AmisSession(raw_values=True) as amis:
             st = amis.status()
+            if not st.desktop_is_default:
+                print(f"Running inside isolated desktop '{st.desktop}'; AMIS windows on WinSta0\\Default are hidden.")
+                return 1
             if not st.amis_running:
-                print("AMIS3 is not running.")
+                print("AMIS3 window is not visible.")
                 return 1
             if st.pending_message_box:
                 print("Pending AMessageBox detected. Resolve it in AMIS before running.")

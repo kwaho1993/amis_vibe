@@ -1,5 +1,5 @@
 ---
-name: amis-rpa
+name: amis_vibe
 description: >-
   Use this skill when developing, debugging, or running AMIS3 Windows UI automation,
   lightweight Python RPA apps, or live AMIS screen structure inspection and diagnostics.
@@ -8,7 +8,7 @@ description: >-
   AMIS-specific table, dropdown, popup, and safety rules.
 ---
 
-# AMIS3 RPA & Vibe-Coding Skill (`amis-rpa`)
+# AMIS3 RPA & Vibe-Coding Skill (`amis_vibe`)
 
 AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색·진단하고, Python RPA 스크립트나 경량 자동화 앱을 안전하게 개발·실행할 때 이 스킬을 사용합니다.
 
@@ -36,13 +36,14 @@ python "<skill_dir>/scripts/amis_rpa.py" recipes list
 ```
 이미 검증된 `Locator`나 파라미터화된 레시피가 있으면 바로 재사용하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)를 따릅니다.
 
-### Step 2: 환경 및 UIPI 권한 진단
+### Step 2: 환경, 데스크톱 격리 및 UIPI 권한 진단
 ```bash
 "<skill_dir>/scripts/bin/amis_ctl.exe" status
 "<skill_dir>/scripts/bin/amis_ctl.exe" windows
 ```
-- `uipi_ok: false` (`access_denied`)이면 AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다. 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
-- `pending_message_box: true`이면 먼저 사용자에게 화면의 메시지 창 처리를 확인하세요.
+- **`desktop_is_default: false`**: 현재 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 격리 데스크톱에서는 `WinSta0\Default`의 AMIS3 창이 전혀 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`로 나타남). *"AMIS 창을 띄워 달라"* 고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 사용자에게 안내하세요.
+- **`uipi_ok: false`** (`access_denied`): AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다(`pending_message_box`는 `null`로 미확인). 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
+- **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
 
 ### Step 3: 구조 탐색 (Raw View + MSAA)
 - **부분 트리 조회** (`--redact` 유지):

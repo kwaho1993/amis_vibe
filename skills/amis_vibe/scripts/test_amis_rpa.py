@@ -33,11 +33,20 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
             reply({"id": rid, "ok": True, "command": "quit", "redacted": True, "data": {"bye": True}, "warnings": []})
             break
         if cmd == "status":
-            reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
-                "version": "1.0.0", "self_elevated": True, "amis_running": True,
-                "amis_elevated": True, "uipi_ok": True, "pending_message_box": False,
-                "amis_hwnd": "0x1234", "amis_title": "AMIS3"
-            }, "warnings": []})
+            if params.get("simulate_sandbox"):
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "version": "1.0.0", "self_elevated": False, "desktop": "exebox-TEST",
+                    "desktop_is_default": False, "amis_process_running": True,
+                    "amis_running": False, "amis_elevated": False, "uipi_ok": True,
+                    "pending_message_box": None, "amis_hwnd": "", "amis_title": "",
+                }, "warnings": ["isolated desktop"]})
+            else:
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "version": "1.0.0", "self_elevated": True, "desktop": "Default",
+                    "desktop_is_default": True, "amis_process_running": True,
+                    "amis_running": True, "amis_elevated": True, "uipi_ok": True,
+                    "pending_message_box": False, "amis_hwnd": "0x1234", "amis_title": "AMIS3"
+                }, "warnings": []})
         elif cmd == "table-read":
             redact = params.get("redact", True)
             cell_val = "[REDACTED len=4 shape=ascii]" if redact else "REAL"
@@ -164,6 +173,17 @@ class AmisRpaTests(unittest.TestCase):
         with self.assertRaises(amis_rpa.PhiLiteralError):
             store.save_recipe("bad2", bad_pid, screen_codes=["VTEST001S"], read_only=True, description="bad")
 
+    def test_status_sandbox_and_null_pending(self) -> None:
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            res = amis.request("status", {"simulate_sandbox": True})
+            info = amis_rpa._parse_status(res)
+            self.assertEqual(info.desktop, "exebox-TEST")
+            self.assertFalse(info.desktop_is_default)
+            self.assertTrue(info.amis_process_running)
+            self.assertFalse(info.amis_running)
+            self.assertIsNone(info.pending_message_box)
+            self.assertEqual(info.warnings, ["isolated desktop"])
+
     def test_bundled_exe_if_present(self) -> None:
         bundled = Path(__file__).resolve().parent / "bin" / "amis_ctl.exe"
         if not bundled.is_file():
@@ -173,6 +193,13 @@ class AmisRpaTests(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertTrue(data["ok"])
         self.assertEqual(data["data"]["version"], "1.0.0")
+
+        st_proc = subprocess.run([str(bundled), "status"], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+        st_json = json.loads(st_proc.stdout)
+        self.assertTrue(st_json["ok"])
+        for key in ("desktop", "desktop_is_default", "amis_process_running", "pending_message_box"):
+            self.assertIn(key, st_json["data"])
 
 
 if __name__ == "__main__":

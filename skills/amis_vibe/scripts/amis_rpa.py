@@ -490,9 +490,33 @@ class StatusInfo:
     amis_running: bool
     amis_elevated: bool
     uipi_ok: bool
-    pending_message_box: bool
+    pending_message_box: Optional[bool]
     amis_hwnd: str
     amis_title: str
+    desktop: str = ""
+    desktop_is_default: bool = True
+    amis_process_running: bool = False
+    warnings: List[str] = field(default_factory=list)
+
+
+def _parse_status(res: Mapping[str, Any]) -> StatusInfo:
+    d = res.get("data", {})
+    raw_pmb = d.get("pending_message_box")
+    pmb: Optional[bool] = None if raw_pmb is None else bool(raw_pmb)
+    return StatusInfo(
+        version=str(d.get("version", "")),
+        self_elevated=bool(d.get("self_elevated", False)),
+        amis_running=bool(d.get("amis_running", False)),
+        amis_elevated=bool(d.get("amis_elevated", False)),
+        uipi_ok=bool(d.get("uipi_ok", True)),
+        pending_message_box=pmb,
+        amis_hwnd=str(d.get("amis_hwnd", "")),
+        amis_title=str(d.get("amis_title", "")),
+        desktop=str(d.get("desktop", "")),
+        desktop_is_default=bool(d.get("desktop_is_default", True)),
+        amis_process_running=bool(d.get("amis_process_running", False)),
+        warnings=[str(w) for w in res.get("warnings", [])],
+    )
 
 
 @dataclass
@@ -672,17 +696,7 @@ class AmisSession:
     # ---- High-level Methods ----
 
     def status(self) -> StatusInfo:
-        d = self.request("status")["data"]
-        return StatusInfo(
-            version=str(d.get("version", "")),
-            self_elevated=bool(d.get("self_elevated", False)),
-            amis_running=bool(d.get("amis_running", False)),
-            amis_elevated=bool(d.get("amis_elevated", False)),
-            uipi_ok=bool(d.get("uipi_ok", True)),
-            pending_message_box=bool(d.get("pending_message_box", False)),
-            amis_hwnd=str(d.get("amis_hwnd", "")),
-            amis_title=str(d.get("amis_title", "")),
-        )
+        return _parse_status(self.request("status"))
 
     def windows(self) -> List[WindowInfo]:
         d = self.request("windows")["data"]
@@ -1004,17 +1018,7 @@ def run_once(
 
 
 def status(*, ctl: Any = None) -> StatusInfo:
-    d = run_once("status", {}, ctl=ctl)["data"]
-    return StatusInfo(
-        version=str(d.get("version", "")),
-        self_elevated=bool(d.get("self_elevated", False)),
-        amis_running=bool(d.get("amis_running", False)),
-        amis_elevated=bool(d.get("amis_elevated", False)),
-        uipi_ok=bool(d.get("uipi_ok", True)),
-        pending_message_box=bool(d.get("pending_message_box", False)),
-        amis_hwnd=str(d.get("amis_hwnd", "")),
-        amis_title=str(d.get("amis_title", "")),
-    )
+    return _parse_status(run_once("status", {}, ctl=ctl))
 
 
 def windows(*, ctl: Any = None) -> List[WindowInfo]:

@@ -38,7 +38,7 @@
 ### 읽기 전용 명령 (기본 `--redact` ON)
 | 명령 | 주요 파라미터 | 반환 데이터 |
 | --- | --- | --- |
-| `status` | — | `self_elevated`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`, `amis_hwnd`, `amis_title` |
+| `status` | — | `self_elevated`, `desktop`, `desktop_is_default`, `amis_process_running`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`(`null` 가능), `amis_hwnd`, `amis_title` |
 | `windows` | — | 깊이 2 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`) |
 | `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..5000) | 중첩 트리 + `visited`, `truncated` |
 | `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` |

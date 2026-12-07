@@ -5,4 +5,4 @@ __pycache__/
 *.log
 *.tmp
 .amis_rpa_tmp/
-!skills/amis-rpa/scripts/bin/amis_ctl.exe
+!skills/amis_vibe/scripts/bin/amis_ctl.exe
