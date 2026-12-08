@@ -805,6 +805,18 @@ class AmisRpaTests(unittest.TestCase):
         self.assertIn("--approve", run_help.stdout)
         self.assertIn("--dry-run", run_help.stdout)
 
+        # Piped output must be UTF-8 even on a cp949 console with no PYTHONIOENCODING.
+        bare_env = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        raw_help = subprocess.run([sys.executable, script, "--help"], capture_output=True, env=bare_env)
+        self.assertEqual(raw_help.returncode, 0)
+        self.assertIn("환경", raw_help.stdout.decode("utf-8"))
+
+        # CLI click --mode must accept every mode amis_ctl.exe supports (and nothing it rejects).
+        click_help = subprocess.run([sys.executable, script, "click", "--help"], capture_output=True, text=True, encoding="utf-8")
+        for mode in ("select", "focus", "check", "uncheck", "left", "middle", "maximize", "restore"):
+            self.assertIn(mode, click_help.stdout)
+        self.assertNotIn("mouse", click_help.stdout)
+
         env = dict(os.environ)
         env["AMIS_RPA_LOCAL_DIR"] = str(Path(self.tmp.name) / "local_preflight")
         pre = subprocess.run(

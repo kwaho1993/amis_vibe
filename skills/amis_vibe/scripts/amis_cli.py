@@ -248,7 +248,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_clk = sub.add_parser("click", help="단일 컨트롤 클릭 (--approve 필수)")
     _add_selector_opts(p_clk)
     _add_ctl_opt(p_clk)
-    p_clk.add_argument("--mode", default="auto", choices=["auto", "invoke", "mouse", "double", "right", "toggle", "toolbar"])
+    p_clk.add_argument(
+        "--mode",
+        default="auto",
+        choices=[
+            "auto", "invoke", "select", "focus", "toggle", "check", "uncheck",
+            "left", "right", "middle", "double", "toolbar", "maximize", "restore",
+        ],
+    )
     p_clk.add_argument("--toolbar-button", default="", help="mode=toolbar 시 툴바 버튼 이름")
     p_clk.add_argument("--timeout-ms", type=int, default=15000)
     p_clk.add_argument("--allow-message-box", action="store_true")
@@ -405,7 +412,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _force_utf8_stdio() -> None:
+    """Emit UTF-8 regardless of console code page (cp949), so agents reading piped output get intact Korean."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: Sequence[str]) -> int:
+    _force_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(list(argv))
     ctl = getattr(args, "ctl", None)

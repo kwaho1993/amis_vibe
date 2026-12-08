@@ -853,18 +853,26 @@ def _set_lnk_run_as_admin(lnk_path: Path) -> None:
     lnk_path.write_bytes(bytes(data))
 
 
+def _console_encoding() -> str:
+    """Encoding of Windows PowerShell 5.1 piped output (OEM code page, e.g. cp949)."""
+    if os.name == "nt":
+        import ctypes
+
+        return f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+    return "utf-8"
+
+
 def _resolve_desktop_dir() -> Path:
     if os.name == "nt":
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=5,
-        )
-        out = proc.stdout.strip()
-        if proc.returncode == 0 and out:
-            return Path(out)
+        # Ask the shell directly (Unicode API) instead of parsing PowerShell output, which is
+        # emitted in the console code page (cp949) and breaks on Korean/OneDrive desktop paths.
+        import ctypes
+        from ctypes import wintypes
+
+        CSIDL_DESKTOPDIRECTORY = 0x0010
+        buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, CSIDL_DESKTOPDIRECTORY, None, 0, buf) == 0 and buf.value:
+            return Path(buf.value)
     return Path.home() / "Desktop"
 
 
@@ -910,7 +918,8 @@ def install_desktop_shortcut(
         ["powershell", "-NoProfile", "-EncodedCommand", encoded_ps],
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding=_console_encoding(),
+        errors="replace",
         timeout=15,
     )
     if proc.returncode != 0 or not lnk_path.is_file():
