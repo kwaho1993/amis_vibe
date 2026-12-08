@@ -39,7 +39,7 @@
 | 명령 | 주요 파라미터 | 반환 데이터 |
 | --- | --- | --- |
 | `status` | — | `self_elevated`, `desktop`, `desktop_is_default`, `amis_process_running`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`(`null` 가능), `amis_hwnd`, `amis_title` |
-| `windows` | — | 깊이 2 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`) |
+| `windows` | — | 작업 창 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`, `visible`, `hwnd`, `active`) + `active_screen_code`, `active_name`, `active_source` (`focus`\|`mdi`\|`zorder`\|`none`), `focused` (`control_type`, `name`, `screen_code`; 값 없음, Edit/DataItem/Document 이름은 마스킹, 없으면 `null`). 활성 창은 AMIS UI 스레드 상태(`GetGUIThreadInfo` → MDI 활성 자식 → z-order)로 판정하므로 터미널이 포그라운드여도 정확합니다. |
 | `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..600), `prune_tables` (true) | 중첩 트리 (`Table` 하위 생략 시 `table_pruned`, `pattern`, `table_summary` 첨부) + `tables_pruned`, `visited`, `truncated` |
 | `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` (각 샘플에 `pattern` 판정 첨부) |
 | `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
@@ -88,6 +88,7 @@
 
 ## 4. 통합 `amis_rpa.py` CLI & 도메인 레시피 실행 (`amis_cli.py`)
 - `python amis_rpa.py --help` / `<command> --help`로 전체 명령과 인자를 조회합니다(`argparse` 기반 단일 진입점).
+- **작업 시작 1회: `python amis_rpa.py context`**: `ready`, `blockers`, `status`(요약), `active_screen_code`, `active_name`, `active_source`(`focus`\|`mdi`\|`zorder`\|`none`, 구버전 exe는 `unsupported`, 차단 시 `unchecked`), `focused`, `windows: [{screen_code, name, active, visible, offscreen, enabled}]`, `popups`, `pending_message_box`, `recipes: [{name, screen_codes, read_only, description, for_active_screen}]`(열린 화면과 맞는 것만, 활성 화면용이 먼저), `locators: {SCREEN: [NAME...]}`, `inbox_count`, `next_steps`(우선순위 순 힌트), `warnings`. 환경 문제는 예외 대신 `ready: false` + `blockers`로 반환합니다.
 - 환경/표면 점검: `python amis_rpa.py preflight` (`ready`, `blockers`, `status`, `bridge_running`, `cache`), `python amis_rpa.py surfaces [--kind window|popup|message_box]` (창·메시지박스·팝업 통합 조회)
 - 읽기/탐색(`@sXXXX:eN` 지원):
   - `tree [--screen-code CODE | @ref] [-i|--interactive] [--compact|--full]` (기본 `--compact`, 자동 스냅샷 저장 및 `@sXXXX:eN` 발급; `@eN` 단축형은 `invalid_ref` 차단)
@@ -108,4 +109,4 @@
 - Python API:
   - `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
   - `with AmisSession(raw_values=False) as amis:` (`surfaces()`, `resolve_ref()`, `read_screen_tables()`, `tree(..., save_snapshot=True)` 및 모든 조작 메서드에 `@sXXXX:eN` 직접 전달 가능)
-  - `SnapshotStore`, `format_compact_tree(...)`, `promote_ref(...)`, `surfaces(...)`, `table_query(...)`, `Table.query(...)`, `extract_amis_tables_from_tree(...)`, `RecipeStore.run_recipe(...)`, `preflight()`
+  - `context()`, `SnapshotStore`, `format_compact_tree(...)`, `promote_ref(...)`, `surfaces(...)`, `table_query(...)`, `Table.query(...)`, `extract_amis_tables_from_tree(...)`, `RecipeStore.run_recipe(...)`, `preflight()`

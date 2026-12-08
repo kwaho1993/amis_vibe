@@ -161,14 +161,12 @@ def _parse_arg_pairs(pairs: Sequence[str]) -> Dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "권장 워크플로우:\n"
-        "  1) amis_rpa.py preflight                              # 환경·권한·데스크톱·캐시 점검\n"
-        "  2) amis_rpa.py surfaces                               # 열려 있는 작업창·모달·팝업 한 번에 확인\n"
-        "  3) amis_rpa.py recipes list                           # 저장된 도메인 레시피 재사용\n"
-        "  4) amis_rpa.py tree --screen-code CODE [-i]           # 기본 compact 스냅샷 + @sXXXX:eN 발급\n"
-        "  5) amis_rpa.py table-query @sXXXX:e3 --where \"D=Y\"    # Ref 또는 --screen-code 로 표 조회\n"
-        "  6) amis_rpa.py locators promote @sXXXX:e5 --save S N  # 검증된 Ref를 영구 Locator로 승격\n"
-        "  7) amis_rpa.py click @sXXXX:e5 --approve              # 승인 게이트가 적용된 단발 클릭/입력(--stdin)\n"
-        "  8) amis_rpa.py run <recipe> [--arg k=v] [--args-stdin] [--dry-run] [--approve]\n"
+        "  1) amis_rpa.py context                                # 준비 상태·활성 화면·맞는 레시피·다음 단계를 한 번에\n"
+        "  2) amis_rpa.py tree --screen-code ACTIVE [-i]         # 활성 화면 compact 스냅샷 + @sXXXX:eN 발급\n"
+        "  3) amis_rpa.py table-query @sXXXX:e3 --where \"D=Y\"    # Ref 또는 --screen-code 로 표 조회\n"
+        "  4) amis_rpa.py locators promote @sXXXX:e5 --save S N  # 검증된 Ref를 영구 Locator로 승격\n"
+        "  5) amis_rpa.py click @sXXXX:e5 --approve              # 승인 게이트가 적용된 단발 클릭/입력(--stdin)\n"
+        "  6) amis_rpa.py run <recipe> [--arg k=v] [--args-stdin] [--dry-run] [--approve]\n"
     )
     parser = argparse.ArgumentParser(
         prog="amis_rpa.py",
@@ -182,6 +180,13 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. preflight
     p_pre = sub.add_parser("preflight", help="AMIS 환경·권한(UIPI)·격리 데스크톱·브릿지·로컬 캐시 점검")
     _add_ctl_opt(p_pre)
+
+    # 1b. context (first call for any AMIS request)
+    p_ctx = sub.add_parser(
+        "context",
+        help="작업 전 1회: 준비 상태·열린 창과 활성 화면·포커스·팝업·맞는 레시피/Locator·inbox·다음 단계",
+    )
+    _add_ctl_opt(p_ctx)
 
     # 2. status
     p_st = sub.add_parser("status", help="현재 UIPI 권한·AMIS 실행 상태·AMessageBox 여부 조회")
@@ -433,6 +438,9 @@ def main(argv: Sequence[str]) -> int:
     try:
         if cmd == "preflight":
             _print_json(amis_rpa.preflight(ctl=ctl))
+            return 0
+        if cmd == "context":
+            _print_json(amis_rpa.context(ctl=ctl))
             return 0
         if cmd == "status":
             _print_json({"ok": True, "data": asdict(amis_rpa.status(ctl=ctl))})

@@ -197,7 +197,19 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                     "code": "target_not_found", "message": "missing"
                 }})
         elif cmd == "windows":
-            if os.environ.get("AMIS_STUB_SURFACES") == "1":
+            if os.environ.get("AMIS_STUB_ACTIVE") == "1":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "count": 2,
+                    "active_screen_code": "VQUERY01S", "active_name": "조회화면[VQUERY01S]", "active_source": "focus",
+                    "focused": {"control_type": "Button", "name": "조회", "screen_code": "VQUERY01S"},
+                    "windows": [
+                        {"name": "검사결과[VSNAP01S]", "screen_code": "VSNAP01S", "path": [0], "enabled": True,
+                         "offscreen": False, "visible": True, "hwnd": "0x10", "active": False},
+                        {"name": "조회화면[VQUERY01S]", "screen_code": "VQUERY01S", "path": [1], "enabled": True,
+                         "offscreen": False, "visible": True, "hwnd": "0x20", "active": True},
+                    ],
+                }, "warnings": []})
+            elif os.environ.get("AMIS_STUB_SURFACES") == "1":
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
                     "windows": [{"name": "검사결과[VSNAP01S]", "screen_code": "VSNAP01S", "path": [0], "enabled": True, "offscreen": False}]
                 }, "warnings": []})
@@ -1097,6 +1109,69 @@ class AmisRpaTests(unittest.TestCase):
         pop_data = json.loads(pop_only.stdout)
         self.assertEqual(pop_data["count"], 1)
         self.assertEqual(pop_data["surfaces"][0]["kind"], "popup")
+
+    def test_context_active_screen_recipes_and_next_steps(self) -> None:
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        local_dir = Path(self.tmp.name) / "local_context"
+        store = amis_rpa.RecipeStore(local_dir)
+        code = "def run(amis):" + chr(10) + "    return {}" + chr(10)
+        store.save_recipe("q_recipe", code, screen_codes=["VQUERY01S"], read_only=True, description="조회 화면용")
+        store.save_recipe("snap_recipe", code, screen_codes=["VSNAP01S"], read_only=True, description="결과 화면용")
+        store.save_recipe("other_recipe", code, screen_codes=["VOTHER01S"], read_only=True, description="닫힌 화면용")
+        store.save_locator("VQUERY01S", "search_btn", amis_rpa.Locator.screen("VQUERY01S").to_dict())
+        (local_dir / "inbox.json").write_text(json.dumps({"entries": [{"id": "cap1"}]}), encoding="utf-8")
+
+        def _ctx(**extra: str) -> dict:
+            env = dict(os.environ)
+            env["AMIS_RPA_LOCAL_DIR"] = str(local_dir)
+            env.update(extra)
+            res = subprocess.run(
+                [sys.executable, script, "context", "--ctl", str(self.stub_path)],
+                capture_output=True, text=True, encoding="utf-8", env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+
+        # Two open screens, AMIS reports VQUERY01S as active.
+        data = _ctx(AMIS_STUB_SURFACES="1", AMIS_STUB_ACTIVE="1")
+        self.assertTrue(data["ready"])
+        self.assertEqual(data["blockers"], [])
+        self.assertEqual(data["active_screen_code"], "VQUERY01S")
+        self.assertEqual(data["active_source"], "focus")
+        self.assertEqual(data["focused"]["name"], "조회")
+        self.assertEqual([w["active"] for w in data["windows"]], [False, True])
+        self.assertEqual([r["name"] for r in data["recipes"]], ["q_recipe", "snap_recipe"])
+        self.assertTrue(data["recipes"][0]["for_active_screen"])
+        self.assertFalse(data["recipes"][1]["for_active_screen"])
+        self.assertEqual(data["locators"], {"VQUERY01S": ["search_btn"]})
+        self.assertEqual(data["inbox_count"], 1)
+        steps = data["next_steps"]
+        self.assertIn("inbox pop", steps[0])
+        self.assertIn("recipes describe q_recipe", steps[1])
+        self.assertIn("tree --screen-code VQUERY01S -i", steps[2])
+
+        # Older amis_ctl.exe without active-window fields: no crash, single screen gets a tree hint.
+        legacy = _ctx(AMIS_STUB_SURFACES="1")
+        self.assertTrue(legacy["ready"])
+        self.assertEqual(legacy["active_screen_code"], "")
+        self.assertEqual(legacy["active_source"], "unsupported")
+        self.assertIsNone(legacy["windows"][0]["active"])
+        self.assertIn("tree --screen-code VSNAP01S -i", legacy["next_steps"][-1])
+
+        # An open AMessageBox blocks readiness and is reported first.
+        blocked = _ctx(AMIS_STUB_SURFACES="1", AMIS_STUB_ACTIVE="1", AMIS_STUB_MSGBOX="1")
+        self.assertFalse(blocked["ready"])
+        self.assertEqual(blocked["blockers"], ["pending_message_box"])
+        self.assertIn("AMessageBox", blocked["next_steps"][0])
+
+        # Missing controller: reported as a blocker, never raised.
+        missing = amis_rpa.context(ctl=str(Path(self.tmp.name) / "no_such_ctl.exe"), local_dir=local_dir)
+        self.assertFalse(missing["ready"])
+        self.assertEqual(missing["blockers"], ["amis_ctl_not_found"])
+
+        legacy_info = amis_rpa._window_info({"name": "x", "screen_code": "X", "path": [0]})
+        self.assertIsNone(legacy_info.active)
+        self.assertEqual(legacy_info.hwnd, "")
 
     def test_app_pack_store_export_import_and_prefs(self) -> None:
         import io

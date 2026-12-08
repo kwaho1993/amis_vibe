@@ -724,6 +724,27 @@ class WindowInfo:
     path: List[int]
     enabled: bool
     offscreen: bool
+    # None when the bundled amis_ctl.exe predates active-window detection.
+    active: Optional[bool] = None
+    visible: Optional[bool] = None
+    hwnd: str = ""
+
+
+def _opt_bool(value: Any) -> Optional[bool]:
+    return None if value is None else bool(value)
+
+
+def _window_info(w: Mapping[str, Any]) -> WindowInfo:
+    return WindowInfo(
+        name=str(w.get("name", "")),
+        screen_code=str(w.get("screen_code", "")),
+        path=[int(x) for x in w.get("path", [])],
+        enabled=bool(w.get("enabled", False)),
+        offscreen=bool(w.get("offscreen", True)),
+        active=_opt_bool(w.get("active")),
+        visible=_opt_bool(w.get("visible")),
+        hwnd=str(w.get("hwnd", "")),
+    )
 
 
 @dataclass
@@ -1472,16 +1493,7 @@ class AmisSession:
 
     def windows(self) -> List[WindowInfo]:
         d = self.request("windows")["data"]
-        return [
-            WindowInfo(
-                name=str(w.get("name", "")),
-                screen_code=str(w.get("screen_code", "")),
-                path=[int(x) for x in w.get("path", [])],
-                enabled=bool(w.get("enabled", False)),
-                offscreen=bool(w.get("offscreen", True)),
-            )
-            for w in d.get("windows", [])
-        ]
+        return [_window_info(w) for w in d.get("windows", [])]
 
     def resolve_ref(
         self,
@@ -1734,11 +1746,20 @@ class AmisSession:
         kind: Optional[str] = None,
         popup_max_depth: int = 2,
         popup_max_nodes: int = 80,
+        status: Optional[StatusInfo] = None,
     ) -> Dict[str, Any]:
-        """Return unified active AMIS windows, modal message boxes, and open WinForms popups."""
-        st = self.status()
+        """Return unified active AMIS windows, modal message boxes, and open WinForms popups.
+
+        `active_screen_code` is the work window active inside AMIS (read from the AMIS UI thread,
+        so it is correct even while the agent's terminal holds the foreground).
+        """
+        st = status if status is not None else self.status()
         items: List[Dict[str, Any]] = []
         warnings: List[str] = list(st.warnings)
+        active_screen_code = ""
+        active_name = ""
+        active_source = "unchecked"
+        focused: Optional[Dict[str, Any]] = None
 
         if st.pending_message_box is True:
             items.append({
@@ -1750,7 +1771,15 @@ class AmisSession:
 
         if st.amis_running and st.uipi_ok:
             try:
-                for w in self.windows():
+                win_data = self.request("windows")["data"]
+                active_screen_code = str(win_data.get("active_screen_code", ""))
+                active_name = str(win_data.get("active_name", ""))
+                # Older amis_ctl.exe builds do not report an active window at all.
+                active_source = str(win_data.get("active_source", "unsupported"))
+                raw_focus = win_data.get("focused")
+                if isinstance(raw_focus, Mapping):
+                    focused = {k: raw_focus.get(k, "") for k in ("control_type", "name", "screen_code")}
+                for w in (_window_info(x) for x in win_data.get("windows", [])):
                     items.append({
                         "kind": "window",
                         "screen_code": w.screen_code,
@@ -1758,6 +1787,8 @@ class AmisSession:
                         "path": list(w.path),
                         "enabled": w.enabled,
                         "offscreen": w.offscreen,
+                        "active": w.active,
+                        "visible": w.visible,
                         "selector": (
                             Locator.screen(w.screen_code).to_dict()
                             if w.screen_code
@@ -1792,6 +1823,10 @@ class AmisSession:
             "uipi_ok": st.uipi_ok,
             "desktop_is_default": st.desktop_is_default,
             "pending_message_box": st.pending_message_box,
+            "active_screen_code": active_screen_code,
+            "active_name": active_name,
+            "active_source": active_source,
+            "focused": focused,
             "count": len(items),
             "surfaces": items,
             "warnings": warnings,
@@ -2049,16 +2084,7 @@ def status(*, ctl: Any = None) -> StatusInfo:
 
 def windows(*, ctl: Any = None) -> List[WindowInfo]:
     d = run_once("windows", {}, ctl=ctl)["data"]
-    return [
-        WindowInfo(
-            name=str(w.get("name", "")),
-            screen_code=str(w.get("screen_code", "")),
-            path=[int(x) for x in w.get("path", [])],
-            enabled=bool(w.get("enabled", False)),
-            offscreen=bool(w.get("offscreen", True)),
-        )
-        for w in d.get("windows", [])
-    ]
+    return [_window_info(w) for w in d.get("windows", [])]
 
 
 def extract_amis_tables_from_tree(tree_data: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -3036,6 +3062,142 @@ def emergency_stop() -> Dict[str, Any]:
     return BridgeClient().emergency_stop()
 
 
+def _status_blockers(st: StatusInfo) -> List[str]:
+    """Readiness blockers derived from `status` (shared by preflight and context)."""
+    blockers: List[str] = []
+    if not st.desktop_is_default:
+        blockers.append("isolated_desktop")
+    elif st.amis_running and not st.uipi_ok:
+        blockers.append("access_denied")
+    elif not st.amis_running:
+        blockers.append("amis_not_running")
+    if st.pending_message_box is True:
+        blockers.append("pending_message_box")
+    return blockers
+
+
+_BLOCKER_HINTS = {
+    "amis_ctl_not_found": "scripts/bin/amis_ctl.exe가 없습니다. 스킬 설치 상태를 사용자에게 확인하세요.",
+    "isolated_desktop": "격리(샌드박스) 데스크톱이라 AMIS 창이 보이지 않습니다. 샌드박스 밖 호스트·관리자 권한 환경에서 실행하도록 안내하세요.",
+    "access_denied": "AMIS는 관리자 권한, 현재 터미널은 일반 권한입니다. 관리자 권한 터미널에서 다시 실행하도록 요청하세요(권한 우회 금지).",
+    "amis_not_running": "AMIS3 창이 없습니다. AMIS 실행·로그인 후 다시 context를 실행하세요.",
+    "pending_message_box": "AMessageBox가 열려 있습니다. 임의로 확인을 누르지 말고 사용자에게 처리를 확인하세요.",
+}
+
+
+def context(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
+    """One call to learn where things stand before any AMIS work.
+
+    Combines readiness (`preflight` blockers), open work windows with the one active inside AMIS,
+    the focused control (name only, never values), popups/message boxes, local recipes/locators
+    matching the open screens, the inbox count, and ordered `next_steps` hints.
+    Never raises for environment problems: they come back as `ready: false` + `blockers`.
+    """
+    store = RecipeStore(local_dir)
+    bc = BridgeClient(local_dir)
+    blockers: List[str] = []
+    warnings: List[str] = []
+    st_dict: Optional[Dict[str, Any]] = None
+    surf: Dict[str, Any] = {}
+    try:
+        with AmisSession(ctl, use_bridge=False) as amis:
+            st = amis.status()
+            blockers = _status_blockers(st)
+            warnings.extend(st.warnings)
+            st_dict = {
+                "self_elevated": st.self_elevated,
+                "desktop_is_default": st.desktop_is_default,
+                "amis_process_running": st.amis_process_running,
+                "amis_running": st.amis_running,
+                "amis_elevated": st.amis_elevated,
+                "uipi_ok": st.uipi_ok,
+                "pending_message_box": st.pending_message_box,
+                "amis_title": st.amis_title,
+            }
+            if st.desktop_is_default and st.amis_running and st.uipi_ok:
+                surf = amis.surfaces(status=st)
+                warnings.extend(w for w in surf.get("warnings", []) if w not in warnings)
+    except CtlNotFoundError as exc:
+        blockers.append("amis_ctl_not_found")
+        warnings.append(exc.message)
+    except AmisRpaError as exc:
+        warnings.append(f"context 조회 실패: {exc.message}")
+
+    items = list(surf.get("surfaces", []))
+    windows_out = [
+        {k: s.get(k) for k in ("screen_code", "name", "active", "visible", "offscreen", "enabled")}
+        for s in items
+        if s.get("kind") == "window"
+    ]
+    popups_out = [
+        {k: s.get(k) for k in ("name", "control_type", "confirm_button")}
+        for s in items
+        if s.get("kind") == "popup"
+    ]
+    open_codes = [str(w["screen_code"]) for w in windows_out if w.get("screen_code")]
+    active_code = str(surf.get("active_screen_code", ""))
+    active_source = str(surf.get("active_source", "unchecked"))
+
+    matching_recipes: List[Dict[str, Any]] = []
+    for name, meta in store.list_recipes().items():
+        codes = [str(c) for c in meta.get("screen_codes", [])]
+        if not set(codes) & set(open_codes):
+            continue
+        matching_recipes.append({
+            "name": name,
+            "screen_codes": codes,
+            "read_only": bool(meta.get("read_only")),
+            "description": str(meta.get("description", "")),
+            "for_active_screen": bool(active_code) and active_code in codes,
+        })
+    matching_recipes.sort(key=lambda r: (not r["for_active_screen"], r["name"]))
+    locators_out = {
+        code: sorted(locs.keys())
+        for code in dict.fromkeys(open_codes)
+        for locs in [store.list_locators(code).get(code, {})]
+        if locs
+    }
+    try:
+        inbox_count = len(bc.inbox_list())
+    except Exception as exc:  # bridge HTTP hiccup must not break the snapshot
+        inbox_count = 0
+        warnings.append(f"inbox 조회 실패: {exc}")
+
+    next_steps: List[str] = [_BLOCKER_HINTS.get(b, b) for b in blockers]
+    if not blockers or blockers == ["pending_message_box"]:
+        if inbox_count:
+            next_steps.append(f"amis_rpa.py inbox pop  # 사용자가 미리 캡처한 {inbox_count}건을 먼저 반영")
+        for r in [r for r in matching_recipes if r["for_active_screen"]][:3]:
+            next_steps.append(f"amis_rpa.py recipes describe {r['name']}  # 활성 화면용 검증 레시피")
+        if active_code:
+            next_steps.append(f"amis_rpa.py tree --screen-code {active_code} -i  # 사용자가 보고 있는 활성 화면")
+        elif len(windows_out) >= 2:
+            next_steps.append("amis_rpa.py interact --mode pick  # 활성 화면을 판정하지 못함: 대상 화면을 사용자에게 지정받기")
+        elif len(windows_out) == 1 and windows_out[0].get("screen_code"):
+            next_steps.append(f"amis_rpa.py tree --screen-code {windows_out[0]['screen_code']} -i  # 유일하게 열린 화면")
+        elif not windows_out:
+            next_steps.append("열린 작업 창이 없습니다. 어떤 화면에서 작업할지 사용자에게 확인하세요.")
+
+    return {
+        "ok": True,
+        "ready": not blockers,
+        "blockers": blockers,
+        "status": st_dict,
+        "active_screen_code": active_code,
+        "active_name": str(surf.get("active_name", "")),
+        "active_source": active_source,
+        "focused": surf.get("focused"),
+        "windows": windows_out,
+        "popups": popups_out,
+        "pending_message_box": (st_dict or {}).get("pending_message_box"),
+        "recipes": matching_recipes,
+        "locators": locators_out,
+        "inbox_count": inbox_count,
+        "next_steps": next_steps,
+        "warnings": warnings,
+    }
+
+
 def preflight(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
     """Check binary, UIPI, desktop isolation, AMIS status, bridge state, and local cache counts."""
     store = RecipeStore(local_dir)
@@ -3064,14 +3226,7 @@ def preflight(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = Non
             "amis_title": st.amis_title,
             "warnings": st.warnings,
         }
-        if not st.desktop_is_default:
-            blockers.append("isolated_desktop")
-        elif st.amis_running and not st.uipi_ok:
-            blockers.append("access_denied")
-        elif not st.amis_running:
-            blockers.append("amis_not_running")
-        if st.pending_message_box is True:
-            blockers.append("pending_message_box")
+        blockers.extend(_status_blockers(st))
 
     bridge_state = bc.state()
     locs = store.list_locators()

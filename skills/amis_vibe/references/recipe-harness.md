@@ -27,13 +27,11 @@ def post_check(amis, result, specimen_no: str, filter_flag: str = "Y"):
 
 ## 2. 5단계 제작 파이프라인
 
-1. **Phase 1 — 환경·표면·기존 레시피 점검 (`preflight` / `surfaces` / `recipes` / `inbox`)**
+1. **Phase 1 — 현재 상태·활성 화면·기존 레시피 점검 (`context`)**
    ```bash
-   python "<skill_dir>/scripts/amis_rpa.py" preflight
-   python "<skill_dir>/scripts/amis_rpa.py" surfaces
-   python "<skill_dir>/scripts/amis_rpa.py" recipes list
-   python "<skill_dir>/scripts/amis_rpa.py" inbox list
+   python "<skill_dir>/scripts/amis_rpa.py" context
    ```
+   - `ready`/`blockers`, `active_screen_code`, 열린 화면과 맞는 `recipes`·`locators`, `inbox_count`, `next_steps`를 한 번에 확인합니다. 이미 맞는 레시피가 있으면 새로 만들지 말고 재사용하세요.
 2. **Phase 2 — 화면 탐색 & 영구 Locator 승격 (`tree -i` → `locators promote` 또는 `interact`)**
    - `tree --screen-code <CODE> -i --max-depth 12 --max-nodes 600` (기본 컴팩트 요약 + `@sXXXX:eN` 발급 + 표 스키마 요약) 또는 플로팅 툴바(`interact --mode pick|sequence`)로 경로와 `item.pattern`을 확정합니다.
    - 탐색에서 확인한 Ref는 `locators promote @sXXXX:eN --verify --save <SCREEN> <NAME>`으로 즉시 영구 `Locator`(`aPanelControl*`/`데이터 패널` 앵커 포함)로 승격해 레시피와 분리합니다.

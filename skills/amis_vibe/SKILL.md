@@ -19,7 +19,7 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
    - **마스킹 우회·개별 셀 UIA 우회 금지**: `find`의 `starts_with` 등으로 마스킹된 값을 한 글자씩 추측해 반복 조회하거나, AMIS 표 셀을 일반 UIA로 개별 탐색하지 마세요. 비-PHI 열(검사코드·플래그·상태 등)이 필요할 때는 아래 **`table-query` / `table-read --unredact-columns`** 1회 호출을 사용합니다.
    - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 환자 식별 원문(등록번호·환자명·주민번호·생년월일·연락처·주소)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
 2. **상태 변경 전 사용자 확인 & 코드 레벨 승인 게이트**
-   - **읽기 전용 명령**(`preflight`, `status`, `windows`, `surfaces`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes`)은 승인 없이 실행할 수 있습니다.
+   - **읽기 전용 명령**(`context`, `preflight`, `status`, `windows`, `surfaces`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes`)은 승인 없이 실행할 수 있습니다.
    - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 기본적으로 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 단일 CLI로 사용하세요 (`amis_rpa.py --help`로 전체 명령/옵션 자기발견 가능; 단발 쓰기 `click`/`input`도 통합 CLI에 노출되나 `--approve` 필수이며, 복합 흐름(`dropdown`/`popup-check`/`popup-row`/`table-click-row`)은 Python `AmisSession` 또는 검증된 레시피로 실행).
    - **상태 변경 동작/레시피 승인 게이트**: CLI `click`/`input`이나 `read_only=False` 레시피를 `amis_rpa.py run`으로 돌리기 전에는 반드시 대상·부작용을 요약해 승인을 받으세요. 미들웨어 UI(`interact --mode choice`) 승인을 우선하며, `click`/`input`/`run` CLI도 `--approve` 없으면 `approval_required`(종료 코드 3)로 자동 차단합니다.
    - **안전한 `--stdin` 입력**: 텍스트/파라미터 입력 시 PowerShell 따옴표 문제와 명령줄 인자 내 PHI 노출을 피하려면 `input --stdin --approve` 또는 `run --args-stdin`을 사용하세요.
@@ -31,29 +31,24 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
 
 ## 2. 표준 작업 워크플로우
 
-### Step 1: 환경 진단(`preflight`) 및 기존 레시피·캡처(`inbox`) 확인
-매번 AMIS 트리를 처음부터 탐색하지 말고, 먼저 환경 준비 상태(`preflight`)와 기존에 승격된 도메인 레시피(`recipes`)·선제 캡처(`inbox`)를 확인합니다.
+### Step 1: `context` 1회로 현재 상태 파악
+AMIS 요청을 받으면 트리를 탐색하기 전에 **반드시 `context`를 한 번** 실행합니다. 여러 조회 명령을 따로 돌리지 마세요.
 ```bash
-python "<skill_dir>/scripts/amis_rpa.py" preflight
-python "<skill_dir>/scripts/amis_rpa.py" inbox list
-python "<skill_dir>/scripts/amis_rpa.py" recipes list
-python "<skill_dir>/scripts/amis_rpa.py" locators list
+python "<skill_dir>/scripts/amis_rpa.py" context
 ```
-- 일치하는 레시피가 있으면 `python "<skill_dir>/scripts/amis_rpa.py" recipes describe <name>`으로 계약·인자를 확인한 뒤 `run <name> --arg key=val` 한 줄로 바로 재사용하세요(`read_only=False` 레시피는 승인 후 `--approve`).
-- 사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었거나 `inbox`에 항목이 있으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON·`pattern`·`note`를 먼저 읽어 작업에 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)와 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
+- **한 번에 반환되는 것**: `ready`/`blockers`, 열린 작업 창 `windows`(각 `active`), `active_screen_code`/`active_source`, `focused`(포커스 컨트롤의 타입·이름, 값 없음), `popups`/`pending_message_box`, 열린 화면에 맞는 `recipes`·`locators`, `inbox_count`, 우선순위 순 `next_steps`.
+- **`next_steps`를 위에서부터 따르세요**: blocker 해결 → `inbox pop` → 활성 화면 레시피 `recipes describe` → `tree --screen-code <활성 화면>`.
+- **"이 화면", "지금 화면", "여기" 요청은 `active_screen_code`가 대상입니다.** AMIS UI 스레드에서 직접 읽으므로 터미널이 포그라운드여도 정확합니다. `active_source`가 `none`/`unsupported`이고 창이 2개 이상이면 추측하지 말고 `interact --mode pick`으로 대상을 받으세요.
+- 맞는 레시피가 있으면 `recipes describe <name>`으로 계약·인자를 확인하고 `run <name> --arg key=val` 한 줄로 재사용하세요(`read_only=False`는 승인 후 `--approve`).
+- `inbox_count > 0`이거나 사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON·`pattern`·`note`를 먼저 읽어 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)와 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
+- **blocker별 대응**:
+  - `isolated_desktop`: 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 `WinSta0\Default`의 AMIS3 창이 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`). *"AMIS 창을 띄워 달라"*고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 안내하세요.
+  - `access_denied`: AMIS는 관리자 권한인데 현재 터미널/에이전트는 일반 권한입니다(`pending_message_box`는 `null`, 미확인). 관리자 권한 터미널에서 다시 실행하도록 요청하세요(권한 우회 시도 금지).
+  - `pending_message_box`: 열린 `AMessageBox`가 있습니다. 임의로 `확인`을 누르지 말고 사용자에게 처리를 확인하세요.
+  - `amis_not_running`: AMIS3 실행·로그인을 요청한 뒤 `context`를 다시 실행하세요.
+- 세부 진단이 필요할 때만 `preflight`, `status`, `windows`, `surfaces`(`--kind window|popup|message_box`), `recipes list`, `locators list`를 개별 실행합니다.
 
-### Step 2: 환경, 데스크톱 격리 및 UIPI 권한 판독 (`preflight` / `surfaces`)
-```bash
-python "<skill_dir>/scripts/amis_rpa.py" surfaces
-python "<skill_dir>/scripts/amis_rpa.py" status
-python "<skill_dir>/scripts/amis_rpa.py" windows
-```
-- **`surfaces`**: 열려 있는 작업 창(`window`) + 모달 `AMessageBox`(`message_box`) + 열린 소유 WinForms 팝업(`popup`)을 단일 세션에서 한 번에 조회합니다(`--kind window|popup|message_box` 필터 가능).
-- **`desktop_is_default: false`**: 현재 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 격리 데스크톱에서는 `WinSta0\Default`의 AMIS3 창이 전혀 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`로 나타남). *"AMIS 창을 띄워 달라"* 고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 사용자에게 안내하세요.
-- **`uipi_ok: false`** (`access_denied`): AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다(`pending_message_box`는 `null`로 미확인). 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
-- **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
-
-### Step 3: 구조 탐색(`tree` 컴팩트 + `@ref`) 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
+### Step 2: 구조 탐색(`tree` 컴팩트 + `@ref`) 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
 - **컴팩트 스냅샷 & 임시 Ref (`tree`, 기본 `--compact`, 표 하위 자동 생략)**:
   ```bash
   python "<skill_dir>/scripts/amis_rpa.py" tree --screen-code VSPSSLR200S -i --max-depth 12 --max-nodes 600
@@ -92,11 +87,11 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
     (화면 내 표가 여러 개면 `ambiguous_target`으로 중단되므로 `--locator <화면> <표이름>` 또는 `--selector-json`으로 특정 표를 지정하세요. Python 코드에서는 `amis.read_screen_tables(code)`로 화면 내 모든 AMIS 표를 `Table`/DataFrame으로 한 번에 읽거나 `table.query(where=..., select=...)` / `table.to_dataframe()`을 사용합니다.)
   - 드롭다운·소유 WinForms 팝업은 [popups-and-dropdowns.md](./references/popups-and-dropdowns.md)의 3패턴 규칙을 따르세요(소유 팝업 조작 시 부모 화면으로 포커스 이동 금지).
 
-### Step 4: Python 앱/스크립트 작성 또는 실행
+### Step 3: Python 앱/스크립트 작성 또는 실행
 - 1회성 탐색은 `amis_ctl.exe <cmd>`, 연속 제어와 앱 개발은 [amis_rpa.py](./scripts/amis_rpa.py)의 `AmisSession`(내부적으로 `amis_ctl.exe serve` JSON-Lines 상주 세션 유지)을 사용하세요.
 - 템플릿은 [minimal_app_template.py](./examples/minimal_app_template.py), 전체 API 스펙은 [cli-and-python-api.md](./references/cli-and-python-api.md)를 참고하세요.
 
-### Step 5: 도메인 레시피 승격 및 사후 검증 (`~/.amis_rpa/local/`)
+### Step 4: 도메인 레시피 승격 및 사후 검증 (`~/.amis_rpa/local/`)
 - **임시 Ref → 영구 `Locator` 승격 및 읽기 전용 레시피**: 탐색 중 확정된 Ref는 `python "<skill_dir>/scripts/amis_rpa.py" locators promote @sXXXX:eN --verify --save <SCREEN> <NAME>`로 `aPanelControl*`/`데이터 패널` 앵커 기반 영구 `Locator`로 승격·저장하세요. 읽기 전용 레시피는 `RecipeStore.save_recipe(..., read_only=True)`로 저장해 다음 세션부터 `amis_rpa.py run <name>`으로 재사용합니다.
 - **상태 변경 레시피**: 클릭·입력·선택 등이 포함된 스크립트는 `def run(amis, **params)` + `def post_check(amis, result, **params)` 계약과 `side_effects`를 명시해 사용자 확인 후 `read_only=False`로 저장하고, `recipes validate` + `run --dry-run`으로 검증합니다. 제작/검증 전체 절차는 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 - **PHI 파라미터화 필수**: 저장하는 모든 레시피에서 환자번호·날짜·코드 등 입력값은 반드시 함수 인자나 `--arg` 파라미터로 분리하세요(`RecipeStore.save_recipe`가 하드코딩된 숫자/주민번호 패턴을 자동 차단합니다).
