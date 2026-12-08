@@ -27,22 +27,23 @@ def post_check(amis, result, specimen_no: str, filter_flag: str = "Y"):
 
 ## 2. 5단계 제작 파이프라인
 
-1. **Phase 1 — 환경·기존 레시피 점검 (`preflight` / `recipes` / `inbox`)**
+1. **Phase 1 — 환경·표면·기존 레시피 점검 (`preflight` / `surfaces` / `recipes` / `inbox`)**
    ```bash
    python "<skill_dir>/scripts/amis_rpa.py" preflight
+   python "<skill_dir>/scripts/amis_rpa.py" surfaces
    python "<skill_dir>/scripts/amis_rpa.py" recipes list
    python "<skill_dir>/scripts/amis_rpa.py" inbox list
    ```
-2. **Phase 2 — 화면 탐색 & 패턴 확정 (`tree` 또는 `interact`)**
-   - `tree --screen-code <CODE> --max-depth 12 --max-nodes 600` (표 하위 생략 + AMIS 표 스키마 요약) 또는 플로팅 툴바(`interact --mode pick|sequence`)로 경로와 `item.pattern`을 확정합니다.
-   - 검증된 UI 경로는 먼저 `RecipeStore.save_locator(...)`에 저장해 레시피와 분리합니다.
+2. **Phase 2 — 화면 탐색 & 영구 Locator 승격 (`tree -i` → `locators promote` 또는 `interact`)**
+   - `tree --screen-code <CODE> -i --max-depth 12 --max-nodes 600` (기본 컴팩트 요약 + `@sXXXX:eN` 발급 + 표 스키마 요약) 또는 플로팅 툴바(`interact --mode pick|sequence`)로 경로와 `item.pattern`을 확정합니다.
+   - 탐색에서 확인한 Ref는 `locators promote @sXXXX:eN --verify --save <SCREEN> <NAME>`으로 즉시 영구 `Locator`(`aPanelControl*`/`데이터 패널` 앵커 포함)로 승격해 레시피와 분리합니다.
 3. **Phase 3 — 레시피 작성 및 정적 검증 (`recipes validate`)**
    - `AmisSession` 기반 Python 함수를 작성하고 정적 검사를 통과시킵니다:
      ```bash
      python "<skill_dir>/scripts/amis_rpa.py" recipes validate path/to/recipe.py --write
      ```
 4. **Phase 4 — Dry-Run·승인·사후 검증 (`run --dry-run` → `run`)**
-   - 실행 전 바인딩 인자와 승인 필요 여부를 먼저 확인합니다:
+   - 실행 전 바인딩 인자와 승인 필요 여부를 먼저 확인합니다(민감 문자열/대량 JSON은 `--args-stdin` 권장):
      ```bash
      python "<skill_dir>/scripts/amis_rpa.py" run <name> --dry-run
      ```

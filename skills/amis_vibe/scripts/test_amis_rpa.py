@@ -14,11 +14,65 @@ import amis_rpa  # noqa: E402
 
 
 STUB_SCRIPT = r"""
-import json, sys
+import json, os, sys
 
 def reply(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+def _vsnap_tree():
+    return {
+        "tree": "uia", "max_depth": 12, "max_nodes": 600, "prune_tables": True,
+        "tables_pruned": 1, "visited": 9, "truncated": False,
+        "root": {
+            "path": [], "control_type": "Window", "name": "검사결과[VSNAP01S]",
+            "has_value": False, "value": "", "enabled": True, "offscreen": False,
+            "children": [
+                {
+                    "path": [0], "control_type": "Pane", "name": "aPanelControl1",
+                    "has_value": False, "value": "", "enabled": True, "offscreen": False,
+                    "children": [
+                        {"path": [0, 0], "control_type": "Button", "name": "조회", "has_value": False, "value": "", "enabled": True, "offscreen": False, "children": []},
+                        {"path": [0, 1], "control_type": "Edit", "name": "[REDACTED len=8 shape=dddddddd]", "has_value": True, "value": "[REDACTED len=4]", "enabled": True, "offscreen": False, "children": []},
+                        {
+                            "path": [0, 2], "control_type": "Table", "name": "결과표",
+                            "has_value": False, "value": "", "enabled": True, "offscreen": False,
+                            "table_pruned": True,
+                            "pattern": {"id": "table_grid", "recommended_commands": ["table-query", "table-read", "table-observe"]},
+                            "table_summary": {"is_amis_table": True, "row_count": 2, "columns": ["검사코드", "D"]},
+                            "children": [],
+                        },
+                    ],
+                },
+                {
+                    "path": [1], "control_type": "Pane", "name": "aPanelControlDup",
+                    "has_value": False, "value": "", "enabled": True, "offscreen": False,
+                    "children": [
+                        {"path": [1, 0], "control_type": "Button", "name": "중복1", "has_value": False, "value": "", "enabled": True, "offscreen": False, "children": []},
+                    ],
+                },
+                {
+                    "path": [2], "control_type": "Pane", "name": "aPanelControlDup",
+                    "has_value": False, "value": "", "enabled": True, "offscreen": False,
+                    "children": [
+                        {"path": [2, 0], "control_type": "Button", "name": "중복2", "has_value": False, "value": "", "enabled": True, "offscreen": False, "children": []},
+                    ],
+                },
+                {"path": [3], "control_type": "Text", "name": "단순 라벨", "has_value": False, "value": "", "enabled": True, "offscreen": False, "children": []},
+            ],
+        },
+    }
+
+_VSNAP_NODES = {
+    (): ("Window", "검사결과[VSNAP01S]", False, ""),
+    (0,): ("Pane", "aPanelControl1", False, ""),
+    (0, 0): ("Button", "조회", False, ""),
+    (0, 1): ("Edit", "[REDACTED len=8 shape=dddddddd]", True, "[REDACTED len=4]"),
+    (0, 2): ("Table", "결과표", False, ""),
+    (1, 0): ("Button", "중복1", False, ""),
+    (2, 0): ("Button", "중복2", False, ""),
+    (3,): ("Text", "단순 라벨", False, ""),
+}
 
 if len(sys.argv) > 1 and sys.argv[1] == "serve":
     for raw in sys.stdin:
@@ -41,16 +95,33 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                     "pending_message_box": None, "amis_hwnd": "", "amis_title": "",
                 }, "warnings": ["isolated desktop"]})
             else:
+                msg_box = os.environ.get("AMIS_STUB_MSGBOX") == "1"
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
                     "version": "1.0.0", "self_elevated": True, "desktop": "Default",
                     "desktop_is_default": True, "amis_process_running": True,
                     "amis_running": True, "amis_elevated": True, "uipi_ok": True,
-                    "pending_message_box": False, "amis_hwnd": "0x1234", "amis_title": "AMIS3"
+                    "pending_message_box": msg_box, "amis_hwnd": "0x1234", "amis_title": "AMIS3"
                 }, "warnings": []})
         elif cmd == "table-read":
             redact = params.get("redact", True)
             sel = params.get("selector", {})
-            if sel.get("screen_code") == "VQUERY01S":
+            if sel.get("screen_code") == "VSNAP01S":
+                all_cols = ["검사코드", "D"]
+                req_cols = list(params.get("columns") or all_cols)
+                unred = set(params.get("unredact_columns") or [])
+                col_indices = [all_cols.index(c) for c in req_cols if c in all_cols]
+                emit_cols = [all_cols[i] for i in col_indices]
+                raw_rows = [(0, ["AC0089", "Y"]), (1, ["AC0090", "N"])]
+                unred_cols = [c for c in emit_cols if (not redact) or (c in unred)]
+                out_rows = [
+                    {"ordinal": ov, "cells": [vals[i] if ((not redact) or (all_cols[i] in unred)) else f"[REDACTED len={len(vals[i])}]" for i in col_indices]}
+                    for ov, vals in raw_rows
+                ]
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": len(unred_cols) < len(emit_cols), "data": {
+                    "columns": emit_cols, "all_columns": all_cols, "unredacted_columns": unred_cols,
+                    "row_count": len(raw_rows), "truncated": False, "rows": out_rows,
+                }, "warnings": []})
+            elif sel.get("screen_code") == "VQUERY01S":
                 all_cols = ["등록번호", "환자명", "검사코드", "D"]
                 raw_rows = [
                     (0, ["12345678", "홍길동", "AC0089", "Y"]),
@@ -81,21 +152,68 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                     "rows": [{"ordinal": 2, "cells": [cell_val, cell_val]}],
                 }, "warnings": []})
         elif cmd == "click":
-            reply({"id": rid, "ok": False, "command": cmd, "error": {
-                "code": "unexpected_message_box", "message": "AMessageBox open"
-            }})
+            sel = params.get("selector", {})
+            if sel.get("screen_code") == "VSNAP01S":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"clicked": True, "selector": sel, "mode": params.get("mode", "auto")}, "warnings": []})
+            else:
+                reply({"id": rid, "ok": False, "command": cmd, "error": {
+                    "code": "unexpected_message_box", "message": "AMessageBox open"
+                }})
         elif cmd == "find":
-            reply({"id": rid, "ok": False, "command": cmd, "error": {
-                "code": "ambiguous_target", "message": "2 matches"
-            }})
+            sel = params.get("selector", {})
+            if sel.get("screen_code") == "VSNAP01S":
+                drift = os.environ.get("AMIS_STUB_DRIFT", "")
+                if drift == "missing":
+                    reply({"id": rid, "ok": False, "command": cmd, "error": {"code": "target_not_found", "message": "missing"}})
+                else:
+                    path = tuple(sel.get("path", []))
+                    ct, nm, hv, vl = _VSNAP_NODES.get(path, ("Button", "조회", False, ""))
+                    if drift == "type":
+                        ct = "Text"
+                    elif drift == "name":
+                        nm = "삭제"
+                    reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                        "total_count": 1, "truncated": False, "visited": 2, "stages": [],
+                        "samples": [{"path": list(path), "control_type": ct, "name": nm, "has_value": hv, "value": vl}],
+                    }, "warnings": []})
+            else:
+                reply({"id": rid, "ok": False, "command": cmd, "error": {
+                    "code": "ambiguous_target", "message": "2 matches"
+                }})
         elif cmd == "read":
-            reply({"id": rid, "ok": False, "command": cmd, "error": {
-                "code": "target_not_found", "message": "missing"
-            }})
+            sel = params.get("selector", {})
+            if sel.get("screen_code") == "VSNAP01S":
+                drift = os.environ.get("AMIS_STUB_DRIFT", "")
+                if drift == "missing":
+                    reply({"id": rid, "ok": False, "command": cmd, "error": {"code": "target_not_found", "message": "missing"}})
+                else:
+                    path = tuple(sel.get("path", []))
+                    _, nm, hv, vl = _VSNAP_NODES.get(path, ("Window", "검사결과[VSNAP01S]", False, ""))
+                    if drift == "name" and not path:
+                        nm = "다른창[VSNAP01S]"
+                    reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"name": nm, "has_value": hv, "value": vl}, "warnings": []})
+            else:
+                reply({"id": rid, "ok": False, "command": cmd, "error": {
+                    "code": "target_not_found", "message": "missing"
+                }})
         elif cmd == "windows":
-            reply({"id": rid, "ok": False, "command": cmd, "error": {
-                "code": "access_denied", "message": "need admin"
-            }})
+            if os.environ.get("AMIS_STUB_SURFACES") == "1":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "windows": [{"name": "검사결과[VSNAP01S]", "screen_code": "VSNAP01S", "path": [0], "enabled": True, "offscreen": False}]
+                }, "warnings": []})
+            else:
+                reply({"id": rid, "ok": False, "command": cmd, "error": {
+                    "code": "access_denied", "message": "need admin"
+                }})
+        elif cmd == "popups":
+            if os.environ.get("AMIS_STUB_POPUP") == "1":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
+                    "open": True, "hwnd": "0x5678", "confirm_button": True,
+                    "tree": {"name": "검체선택", "control_type": "Pane", "path": [], "children": []},
+                    "truncated": False,
+                }, "warnings": []})
+            else:
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"open": False, "confirm_button": False}, "warnings": []})
         elif cmd == "pick":
             multi = bool(params.get("multi", False))
             item = {"selector": {"scope": "subwindow", "screen_code": "VTEST001S", "path": [0, 1]}, "control_type": "Button", "name": "조회"}
@@ -104,7 +222,9 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                    "data": {"cancelled": False, "multi": multi, "count": len(items), "item": item, "items": items}, "warnings": []})
         elif cmd == "tree":
             sel = params.get("selector", {})
-            if sel.get("screen_code") == "VQUERY01S":
+            if sel.get("screen_code") == "VSNAP01S":
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": _vsnap_tree(), "warnings": []})
+            elif sel.get("screen_code") == "VQUERY01S":
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
                     "tree": "uia", "max_depth": 12, "max_nodes": 600, "prune_tables": True,
                     "tables_pruned": 2, "visited": 5, "truncated": False,
@@ -197,6 +317,8 @@ else:
                 "columns": emit_cols, "all_columns": all_cols, "unredacted_columns": unred_cols,
                 "row_count": len(raw_rows), "truncated": False, "rows": out_rows,
             }, "warnings": []})
+        elif cmd == "tree" and params.get("selector", {}).get("screen_code") == "VSNAP01S":
+            reply({"ok": True, "command": cmd, "redacted": True, "data": _vsnap_tree(), "warnings": []})
         elif cmd == "status":
             reply({"ok": True, "command": cmd, "redacted": redact, "data": {
                 "single_shot": True, "redact": redact, "version": "1.0.0",
@@ -217,8 +339,14 @@ class AmisRpaTests(unittest.TestCase):
         self.stub_path = Path(self.tmp.name) / "fake_ctl.py"
         self.stub_path.write_text(STUB_SCRIPT, encoding="utf-8")
         self.ctl = [sys.executable, str(self.stub_path)]
+        self._old_local_dir = os.environ.get("AMIS_RPA_LOCAL_DIR")
+        os.environ["AMIS_RPA_LOCAL_DIR"] = str(Path(self.tmp.name) / "local_default")
 
     def tearDown(self) -> None:
+        if self._old_local_dir is None:
+            os.environ.pop("AMIS_RPA_LOCAL_DIR", None)
+        else:
+            os.environ["AMIS_RPA_LOCAL_DIR"] = self._old_local_dir
         self.tmp.cleanup()
 
     def test_locator_builder_and_roundtrip(self) -> None:
@@ -621,6 +749,172 @@ class AmisRpaTests(unittest.TestCase):
         )
         self.assertEqual(fail_pc.returncode, 1)
         self.assertFalse(json.loads(fail_pc.stdout)["verified"])
+
+        # run --args-stdin
+        stdin_run = subprocess.run(
+            [sys.executable, script, "run", "write_action", "--args-stdin", "--approve", "--no-bridge", "--ctl", str(self.stub_path)],
+            input='{"count": 2}\n',
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(stdin_run.returncode, 0, stdin_run.stderr)
+        self.assertTrue(json.loads(stdin_run.stdout)["verified"])
+
+    def test_compact_tree_refs_promote_and_stale_ref(self) -> None:
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        local_dir = Path(self.tmp.name) / "local_refs"
+        env = dict(os.environ)
+        env["AMIS_RPA_LOCAL_DIR"] = str(local_dir)
+
+        def _cli(*cli_args: str, stdin_text: str | None = None, extra_env: dict[str, str] | None = None):
+            run_env = dict(env)
+            if extra_env:
+                run_env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, script] + list(cli_args),
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=run_env,
+            )
+
+        # 1. Default compact tree & -i interactive filter
+        compact_res = _cli("tree", "--screen-code", "VSNAP01S", "--ctl", str(self.stub_path))
+        self.assertEqual(compact_res.returncode, 0, compact_res.stderr)
+        compact = json.loads(compact_res.stdout)
+        self.assertTrue(compact["ok"])
+        self.assertIn("lines", compact)
+        self.assertFalse(compact["interactive_only"])
+        self.assertEqual(len(compact["tables"]), 1)
+        self.assertTrue(any("단순 라벨" in ln for ln in compact["lines"]))
+
+        inter_res = _cli("tree", "--screen-code", "VSNAP01S", "-i", "--ctl", str(self.stub_path))
+        self.assertEqual(inter_res.returncode, 0, inter_res.stderr)
+        inter = json.loads(inter_res.stdout)
+        self.assertTrue(inter["interactive_only"])
+        self.assertFalse(any("단순 라벨" in ln for ln in inter["lines"]))
+
+        # 2. --full preserves full tree JSON + snapshot_id + @sXXXX:eN on nodes
+        full_res = _cli("tree", "--screen-code", "VSNAP01S", "--full", "--ctl", str(self.stub_path))
+        self.assertEqual(full_res.returncode, 0, full_res.stderr)
+        full = json.loads(full_res.stdout)
+        snap_id = full["snapshot_id"]
+        self.assertTrue(snap_id.startswith("s"))
+        root_node = full["data"]["root"]
+        btn_ref = root_node["children"][0]["children"][0]["ref"]
+        edit_ref = root_node["children"][0]["children"][1]["ref"]
+        tbl_ref = root_node["children"][0]["children"][2]["ref"]
+        dup_btn_ref = root_node["children"][1]["children"][0]["ref"]
+        self.assertTrue(btn_ref.startswith(f"@{snap_id}:e"))
+
+        # 3. Bare @eN rejected with exit code 2 / invalid_ref
+        bare = _cli("read", "@e3", "--ctl", str(self.stub_path))
+        self.assertEqual(bare.returncode, 2)
+        self.assertEqual(json.loads(bare.stdout)["error"]["code"], "invalid_ref")
+
+        # 4. Qualified @ref works on read & table-query
+        rd = _cli("read", btn_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(rd.returncode, 0, rd.stderr)
+        self.assertEqual(json.loads(rd.stdout)["data"]["name"], "조회")
+
+        tq = _cli("table-query", tbl_ref, "--where", "D=Y", "--select", "검사코드,D", "--ctl", str(self.stub_path))
+        self.assertEqual(tq.returncode, 0, tq.stderr)
+        tq_json = json.loads(tq.stdout)
+        self.assertEqual(tq_json["matched_rows"], 1)
+        self.assertEqual(tq_json["rows"][0]["cells"]["검사코드"], "AC0089")
+
+        # 5. Live STALE_REF: control_type drift & name drift return exit 4 before mutating
+        drift_type = _cli("click", btn_ref, "--approve", "--ctl", str(self.stub_path), extra_env={"AMIS_STUB_DRIFT": "type"})
+        self.assertEqual(drift_type.returncode, 4)
+        self.assertEqual(json.loads(drift_type.stdout)["error"]["code"], "stale_ref")
+
+        drift_name = _cli("click", btn_ref, "--approve", "--ctl", str(self.stub_path), extra_env={"AMIS_STUB_DRIFT": "name"})
+        self.assertEqual(drift_name.returncode, 4)
+        self.assertEqual(json.loads(drift_name.stdout)["error"]["code"], "stale_ref")
+
+        # 6. CLI click/input --approve gate & --stdin safe input (no raw text leaked in error JSON)
+        blocked_click = _cli("click", btn_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(blocked_click.returncode, 3)
+        self.assertEqual(json.loads(blocked_click.stdout)["error"]["code"], "approval_required")
+
+        ok_click = _cli("click", btn_ref, "--approve", "--ctl", str(self.stub_path))
+        self.assertEqual(ok_click.returncode, 0, ok_click.stderr)
+        self.assertTrue(json.loads(ok_click.stdout)["data"]["clicked"])
+
+        blocked_inp = _cli("input", edit_ref, "--stdin", "--ctl", str(self.stub_path), stdin_text="SECRET_PATIENT_VAL\n")
+        self.assertEqual(blocked_inp.returncode, 3)
+        self.assertNotIn("SECRET_PATIENT_VAL", blocked_inp.stdout)
+        self.assertEqual(json.loads(blocked_inp.stdout)["recipe"]["text_length"], len("SECRET_PATIENT_VAL"))
+
+        ok_inp = subprocess.run(
+            [sys.executable, script, "input", edit_ref, "--stdin", "--approve", "--ctl", str(self.stub_path)],
+            input=b"line1\nline2\r\n",
+            capture_output=True,
+            env=env,
+        )
+        self.assertEqual(ok_inp.returncode, 0, ok_inp.stderr.decode("utf-8", errors="replace"))
+        self.assertEqual(json.loads(ok_inp.stdout.decode("utf-8"))["data"]["echo"]["text"], "line1\nline2")
+
+        # Focused input (no target selector/ref) with --keep-trailing-newline
+        focus_inp = _cli("input", "--stdin", "--keep-trailing-newline", "--approve", "--ctl", str(self.stub_path), stdin_text="abc\n")
+        self.assertEqual(focus_inp.returncode, 0, focus_inp.stderr)
+        self.assertEqual(json.loads(focus_inp.stdout)["data"]["echo"]["text"], "abc\n")
+
+        # 7. locators promote: unique aPanelControl1 -> panel_anchor, duplicate -> direct_path
+        prom_anchor = _cli("locators", "promote", btn_ref, "--verify", "--save", "VSNAP01S", "search_btn", "--note", "조회버튼", "--ctl", str(self.stub_path))
+        self.assertEqual(prom_anchor.returncode, 0, prom_anchor.stderr)
+        pa_json = json.loads(prom_anchor.stdout)
+        self.assertEqual(pa_json["anchor_strategy"], "panel_anchor")
+        self.assertEqual(pa_json["locator"]["steps"][0]["condition"]["children"][1]["value"], "aPanelControl1")
+        self.assertEqual(pa_json["locator"]["steps"][1]["path"], [0])
+        self.assertEqual(pa_json["saved"]["name"], "search_btn")
+
+        prom_dup = _cli("locators", "promote", dup_btn_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(prom_dup.returncode, 0, prom_dup.stderr)
+        self.assertEqual(json.loads(prom_dup.stdout)["anchor_strategy"], "direct_path")
+
+        # 8. Superseded snapshot triggers stale_ref; TTL expiry also triggers stale_ref
+        _cli("tree", "--screen-code", "VSNAP01S", "--ctl", str(self.stub_path))
+        superseded = _cli("read", btn_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(superseded.returncode, 4)
+        self.assertEqual(json.loads(superseded.stdout)["error"]["code"], "stale_ref")
+
+        expired_tree = json.loads(_cli("tree", "--screen-code", "VSNAP01S", "--full", "--ctl", str(self.stub_path), extra_env={"AMIS_RPA_SNAPSHOT_TTL": "0.001"}).stdout)
+        exp_ref = expired_tree["data"]["root"]["children"][0]["children"][0]["ref"]
+        import time
+        time.sleep(0.02)
+        exp_res = _cli("read", exp_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(exp_res.returncode, 4)
+        self.assertEqual(json.loads(exp_res.stdout)["error"]["code"], "stale_ref")
+
+    def test_surfaces_unified_view(self) -> None:
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        env = dict(os.environ)
+        env["AMIS_RPA_LOCAL_DIR"] = str(Path(self.tmp.name) / "local_surfaces")
+        env["AMIS_STUB_SURFACES"] = "1"
+        env["AMIS_STUB_POPUP"] = "1"
+        env["AMIS_STUB_MSGBOX"] = "1"
+
+        res = subprocess.run(
+            [sys.executable, script, "surfaces", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        kinds = [s["kind"] for s in data["surfaces"]]
+        self.assertEqual(kinds, ["message_box", "window", "popup"])
+        self.assertEqual(data["surfaces"][1]["screen_code"], "VSNAP01S")
+        self.assertTrue(data["surfaces"][2]["confirm_button"])
+
+        pop_only = subprocess.run(
+            [sys.executable, script, "surfaces", "--kind", "popup", "--ctl", str(self.stub_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+        )
+        self.assertEqual(pop_only.returncode, 0, pop_only.stderr)
+        pop_data = json.loads(pop_only.stdout)
+        self.assertEqual(pop_data["count"], 1)
+        self.assertEqual(pop_data["surfaces"][0]["kind"], "popup")
 
 
 if __name__ == "__main__":

@@ -19,9 +19,10 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
    - **마스킹 우회·개별 셀 UIA 우회 금지**: `find`의 `starts_with` 등으로 마스킹된 값을 한 글자씩 추측해 반복 조회하거나, AMIS 표 셀을 일반 UIA로 개별 탐색하지 마세요. 비-PHI 열(검사코드·플래그·상태 등)이 필요할 때는 아래 **`table-query` / `table-read --unredact-columns`** 1회 호출을 사용합니다.
    - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 환자 식별 원문(등록번호·환자명·주민번호·생년월일·연락처·주소)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
 2. **상태 변경 전 사용자 확인 & 코드 레벨 승인 게이트**
-   - **읽기 전용 명령**(`preflight`, `status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes`)은 승인 없이 실행할 수 있습니다.
-   - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 기본적으로 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 단일 CLI로 사용하세요 (`amis_rpa.py --help`로 전체 명령/옵션 자기발견 가능; 네이티브 쓰기 명령 `click`/`input`/`dropdown`/`popup-check`/`popup-row`/`table-click-row`는 승인 후 Python `AmisSession` 또는 검증된 레시피로 실행).
-   - **상태 변경 동작/레시피 승인 게이트**: 상태 변경 동작을 직접 실행하거나 `read_only=False` 레시피를 `amis_rpa.py run`으로 돌리기 전에는 반드시 대상·부작용을 요약해 승인을 받으세요. 미들웨어 UI(`interact --mode choice`) 승인을 우선하며, `run` CLI도 `--approve` 없으면 `approval_required`(종료 코드 3)로 자동 차단합니다.
+   - **읽기 전용 명령**(`preflight`, `status`, `windows`, `surfaces`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes`)은 승인 없이 실행할 수 있습니다.
+   - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 기본적으로 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 단일 CLI로 사용하세요 (`amis_rpa.py --help`로 전체 명령/옵션 자기발견 가능; 단발 쓰기 `click`/`input`도 통합 CLI에 노출되나 `--approve` 필수이며, 복합 흐름(`dropdown`/`popup-check`/`popup-row`/`table-click-row`)은 Python `AmisSession` 또는 검증된 레시피로 실행).
+   - **상태 변경 동작/레시피 승인 게이트**: CLI `click`/`input`이나 `read_only=False` 레시피를 `amis_rpa.py run`으로 돌리기 전에는 반드시 대상·부작용을 요약해 승인을 받으세요. 미들웨어 UI(`interact --mode choice`) 승인을 우선하며, `click`/`input`/`run` CLI도 `--approve` 없으면 `approval_required`(종료 코드 3)로 자동 차단합니다.
+   - **안전한 `--stdin` 입력**: 텍스트/파라미터 입력 시 PowerShell 따옴표 문제와 명령줄 인자 내 PHI 노출을 피하려면 `input --stdin --approve` 또는 `run --args-stdin`을 사용하세요.
    - **허용 범위 확장**: 대화 중 사용자가 명시적으로 허용 범위를 넓힌 경우(예: *"이 화면 조회 버튼 클릭까지는 확인 없이 진행해도 돼"*, *"방금 만든 조회 레시피는 자동 실행 허용"*), 해당 대화에서 합의된 대상·동작 범위에 한해 추가 확인 없이 실행(`run --approve` 포함)하고, 범위 밖의 입력·저장·전송 동작은 다시 확인을 받으세요.
 3. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
    - `unexpected_message_box`, `ambiguous_target`, `access_denied` 오류가 발생하면 임의로 첫 후보를 고르거나 `확인` 버튼을 누르지 말고 즉시 중단해 사용자에게 보고하세요.
@@ -41,21 +42,26 @@ python "<skill_dir>/scripts/amis_rpa.py" locators list
 - 일치하는 레시피가 있으면 `python "<skill_dir>/scripts/amis_rpa.py" recipes describe <name>`으로 계약·인자를 확인한 뒤 `run <name> --arg key=val` 한 줄로 바로 재사용하세요(`read_only=False` 레시피는 승인 후 `--approve`).
 - 사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었거나 `inbox`에 항목이 있으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON·`pattern`·`note`를 먼저 읽어 작업에 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)와 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 
-### Step 2: 환경, 데스크톱 격리 및 UIPI 권한 판독 (`preflight` / `windows`)
+### Step 2: 환경, 데스크톱 격리 및 UIPI 권한 판독 (`preflight` / `surfaces`)
 ```bash
+python "<skill_dir>/scripts/amis_rpa.py" surfaces
 python "<skill_dir>/scripts/amis_rpa.py" status
 python "<skill_dir>/scripts/amis_rpa.py" windows
 ```
+- **`surfaces`**: 열려 있는 작업 창(`window`) + 모달 `AMessageBox`(`message_box`) + 열린 소유 WinForms 팝업(`popup`)을 단일 세션에서 한 번에 조회합니다(`--kind window|popup|message_box` 필터 가능).
 - **`desktop_is_default: false`**: 현재 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 격리 데스크톱에서는 `WinSta0\Default`의 AMIS3 창이 전혀 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`로 나타남). *"AMIS 창을 띄워 달라"* 고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 사용자에게 안내하세요.
 - **`uipi_ok: false`** (`access_denied`): AMIS가 관리자 권한인데 현재 터미널/에이전트가 일반 권한입니다(`pending_message_box`는 `null`로 미확인). 사용자에게 관리자 권한 터미널 재실행을 요청하세요(권한 우회 시도 금지).
 - **`pending_message_box: true`**: 화면에 열린 `AMessageBox`가 있으므로 먼저 사용자에게 메시지 창 처리를 확인하세요.
 
-### Step 3: 구조 탐색 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
-- **부분 트리 조회 (`tree`, 표 하위 자동 생략)**:
+### Step 3: 구조 탐색(`tree` 컴팩트 + `@ref`) 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
+- **컴팩트 스냅샷 & 임시 Ref (`tree`, 기본 `--compact`, 표 하위 자동 생략)**:
   ```bash
-  python "<skill_dir>/scripts/amis_rpa.py" tree --screen-code VSPSSLR200S --max-depth 12 --max-nodes 600
+  python "<skill_dir>/scripts/amis_rpa.py" tree --screen-code VSPSSLR200S -i --max-depth 12 --max-nodes 600
   ```
-  `tree`는 기본 `prune_tables=true`로 `TableControl` 하위의 행·셀 UIA 스캔을 자동 생략(`table_pruned: true`)해 지연/컨텍스트 폭증을 막고, 대신 해당 표 노드에 `pattern` 판정과 **`table_summary` (`is_amis_table`, `columns`, `row_count`)** 를 즉시 첨부합니다(`max_depth <= 12`, `max_nodes <= 600`).
+  `tree`는 기본 `--compact` 한 줄 요약 + 표 하위 자동 생략(`prune_tables=true`, `table_summary`에 `is_amis_table`/`columns`/`row_count` 첨부, `max_depth <= 12`, `max_nodes <= 600`)으로 동작하며, `-i`/`--interactive`로 상호작용 요소와 AMIS 표만 추려 토큰을 최소화할 수 있습니다(전체 중첩 JSON이 필요하면 `--full`).
+- **스냅샷 한정 Ref (`@sXXXX:eN`)와 엄격한 `STALE_REF` 검증**:
+  - `tree`는 각 노드에 `@s1a2b3c4:e7` 형식의 스냅샷 Ref를 발급해 `read @s1a2b3c4:e7`, `table-query @s1a2b3c4:e3 --where "D=Y"`, `click @s1a2b3c4:e7 --approve`, `input @s1a2b3c4:e5 --stdin --approve`, `locators promote @s1a2b3c4:e7 --save SCREEN NAME`에서 바로 재사용할 수 있습니다.
+  - 단발 `@e7`은 거부되며(`invalid_ref`, 종료 코드 2), 같은 스코프에 새 `tree`가 찍히거나 TTL(기본 300초)이 지나거나 실행 직전 라이브 컨트롤의 타입·이름이 달라지면 **`stale_ref`(종료 코드 4)** 로 차단됩니다. 새 `tree`를 다시 취득하세요.
 - **미들웨어 UI 호출 트리거 기준표 (채팅 대신 언제 툴바를 띄울지)**:
   | 상황 (트리거 조건) | 호출 모드 | 판단 기준 |
   | --- | --- | --- |
@@ -91,7 +97,7 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
 - 템플릿은 [minimal_app_template.py](./examples/minimal_app_template.py), 전체 API 스펙은 [cli-and-python-api.md](./references/cli-and-python-api.md)를 참고하세요.
 
 ### Step 5: 도메인 레시피 승격 및 사후 검증 (`~/.amis_rpa/local/`)
-- **탐색 경로(`Locator`) 및 읽기 전용 레시피**: 검증에 성공하면 즉시 `RecipeStore.save_locator(...)` / `RecipeStore.save_recipe(..., read_only=True)`로 저장해 다음 세션부터 `amis_rpa.py run <name>`으로 재사용하세요.
+- **임시 Ref → 영구 `Locator` 승격 및 읽기 전용 레시피**: 탐색 중 확정된 Ref는 `python "<skill_dir>/scripts/amis_rpa.py" locators promote @sXXXX:eN --verify --save <SCREEN> <NAME>`로 `aPanelControl*`/`데이터 패널` 앵커 기반 영구 `Locator`로 승격·저장하세요. 읽기 전용 레시피는 `RecipeStore.save_recipe(..., read_only=True)`로 저장해 다음 세션부터 `amis_rpa.py run <name>`으로 재사용합니다.
 - **상태 변경 레시피**: 클릭·입력·선택 등이 포함된 스크립트는 `def run(amis, **params)` + `def post_check(amis, result, **params)` 계약과 `side_effects`를 명시해 사용자 확인 후 `read_only=False`로 저장하고, `recipes validate` + `run --dry-run`으로 검증합니다. 제작/검증 전체 절차는 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 - **PHI 파라미터화 필수**: 저장하는 모든 레시피에서 환자번호·날짜·코드 등 입력값은 반드시 함수 인자나 `--arg` 파라미터로 분리하세요(`RecipeStore.save_recipe`가 하드코딩된 숫자/주민번호 패턴을 자동 차단합니다).
 

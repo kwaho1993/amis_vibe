@@ -69,6 +69,8 @@ def _add_ctl_opt(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_selector_opts(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("target_ref", nargs="?", default="", help="스냅샷 임시 참조 (예: @s1a2b3c4:e5)")
+    parser.add_argument("--ref", default="", help="스냅샷 임시 참조 (--ref @s1a2b3c4:e5)")
     parser.add_argument("--screen-code", default="", help="AMIS 작업 창 화면코드 (예: VSPSSLR200S)")
     parser.add_argument("--window-name", default="", help="AMIS 창 제목")
     parser.add_argument("--scope", default="", choices=["", "root", "subwindow"], help="기준 범위 (root|subwindow)")
@@ -77,6 +79,67 @@ def _add_selector_opts(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--locator", nargs=2, metavar=("SCREEN", "NAME"), help="저장된 Locator 사용")
     parser.add_argument("--selector-file", default="", help="Selector JSON 파일 경로")
     parser.add_argument("--selector-json", default="", help="Selector JSON 문자열")
+
+
+def _has_explicit_selector_opts(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "selector_file", "")
+        or getattr(args, "selector_json", "")
+        or getattr(args, "locator", None)
+        or getattr(args, "screen_code", "")
+        or getattr(args, "window_name", "")
+        or getattr(args, "scope", "")
+        or getattr(args, "path", "")
+    )
+
+
+def _resolve_target_arg(
+    args: argparse.Namespace,
+    store: amis_rpa.RecipeStore,
+    *,
+    default_depth_type: Optional[str] = None,
+    required: bool = True,
+) -> Any:
+    pos_ref = (getattr(args, "target_ref", "") or "").strip()
+    opt_ref = (getattr(args, "ref", "") or "").strip()
+    if pos_ref and not pos_ref.startswith("@"):
+        raise amis_rpa.ProtocolError(
+            f"위치 인자는 @<snapshot_id>:e<N> 형식이어야 합니다: {pos_ref!r}",
+            code="usage",
+            command=args.command,
+        )
+    if pos_ref and opt_ref:
+        raise amis_rpa.ProtocolError("위치 인자 ref와 --ref를 동시에 지정할 수 없습니다.", code="usage", command=args.command)
+    raw_ref = pos_ref or opt_ref
+    if raw_ref:
+        if _has_explicit_selector_opts(args):
+            raise amis_rpa.ProtocolError(
+                "@ref와 --screen-code/--locator 등 선택자 옵션을 동시에 사용할 수 없습니다.",
+                code="usage",
+                command=args.command,
+            )
+        canonical_ref, _, _ = amis_rpa.parse_qualified_ref(raw_ref, command=args.command)
+        return canonical_ref
+    if not required and not _has_explicit_selector_opts(args):
+        return None
+    return _resolve_selector(args, store, default_depth_type=default_depth_type)
+
+
+def _describe_target_safe(target: Any) -> Any:
+    if target is None:
+        return "(focused_control)"
+    if isinstance(target, str):
+        return target
+    if isinstance(target, Mapping):
+        out: Dict[str, Any] = {"scope": target.get("scope", "root")}
+        if target.get("screen_code"):
+            out["screen_code"] = target["screen_code"]
+        if target.get("window_name"):
+            out["window_name"] = target["window_name"]
+        if target.get("path"):
+            out["path"] = target["path"]
+        return out
+    return str(target)
 
 
 def _parse_arg_pairs(pairs: Sequence[str]) -> Dict[str, Any]:
@@ -95,16 +158,18 @@ def _parse_arg_pairs(pairs: Sequence[str]) -> Dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "권장 워크플로우:\n"
-        "  1) amis_rpa.py preflight               # 환경·권한·데스크톱·캐시 점검\n"
-        "  2) amis_rpa.py recipes list            # 저장된 도메인 레시피 재사용\n"
-        "  3) amis_rpa.py tree --screen-code CODE # 표 하위 생략 트리 + AMIS 표 스키마 요약\n"
-        "  4) amis_rpa.py table-query --screen-code CODE --where \"D=Y\" --select \"검사코드,D\"\n"
-        "  5) amis_rpa.py interact --mode pick    # 모호한 요소/시퀀스는 플로팅 툴바로 협업\n"
-        "  6) amis_rpa.py run <recipe> [--arg k=v] [--dry-run] [--approve]\n"
+        "  1) amis_rpa.py preflight                              # 환경·권한·데스크톱·캐시 점검\n"
+        "  2) amis_rpa.py surfaces                               # 열려 있는 작업창·모달·팝업 한 번에 확인\n"
+        "  3) amis_rpa.py recipes list                           # 저장된 도메인 레시피 재사용\n"
+        "  4) amis_rpa.py tree --screen-code CODE [-i]           # 기본 compact 스냅샷 + @sXXXX:eN 발급\n"
+        "  5) amis_rpa.py table-query @sXXXX:e3 --where \"D=Y\"    # Ref 또는 --screen-code 로 표 조회\n"
+        "  6) amis_rpa.py locators promote @sXXXX:e5 --save S N  # 검증된 Ref를 영구 Locator로 승격\n"
+        "  7) amis_rpa.py click @sXXXX:e5 --approve              # 승인 게이트가 적용된 단발 클릭/입력(--stdin)\n"
+        "  8) amis_rpa.py run <recipe> [--arg k=v] [--args-stdin] [--dry-run] [--approve]\n"
     )
     parser = argparse.ArgumentParser(
         prog="amis_rpa.py",
-        description="AMIS3 Vibe-Coding & RPA Unified CLI (읽기·탐색·표조회·미들웨어·레시피 실행)",
+        description="AMIS3 Vibe-Coding & RPA Unified CLI (읽기·탐색·스냅샷Ref·표조회·미들웨어·레시피 실행)",
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -123,14 +188,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_win = sub.add_parser("windows", help="열려 있는 AMIS 깊이 2 작업 창([화면코드]) 목록")
     _add_ctl_opt(p_win)
 
+    # 3b. surfaces
+    p_surf = sub.add_parser("surfaces", help="작업 창·모달 AMessageBox·열린 소유 팝업을 단일 세션에서 통합 조회")
+    _add_ctl_opt(p_surf)
+    p_surf.add_argument("--kind", default="", choices=["", "window", "popup", "message_box"], help="특정 표면 종류만 필터")
+    p_surf.add_argument("--popup-max-depth", type=int, default=2)
+    p_surf.add_argument("--popup-max-nodes", type=int, default=80)
+
     # 4. tree
-    p_tree = sub.add_parser("tree", help="UIA/MSAA 하위 트리 덤프 (기본 Table 하위 생략 + 열 요약)")
+    p_tree = sub.add_parser("tree", help="UIA/MSAA 스냅샷 트리 (기본 --compact + @sXXXX:eN + Table 요약)")
     _add_selector_opts(p_tree)
     _add_ctl_opt(p_tree)
     p_tree.add_argument("--tree", dest="tree_kind", default="uia", choices=["uia", "msaa"], help="트리 종류")
     p_tree.add_argument("--max-depth", type=int, default=3, help="최대 깊이 (1..12)")
     p_tree.add_argument("--max-nodes", type=int, default=200, help="최대 노드 수 (1..600)")
     p_tree.add_argument("--no-prune-tables", action="store_true", help="TableControl 하위 생략 끄기")
+    p_tree.add_argument("-i", "--interactive", action="store_true", help="상호작용 요소·AMIS 표만 필터링")
+    tree_fmt = p_tree.add_mutually_exclusive_group()
+    tree_fmt.add_argument("--compact", action="store_true", help="컴팩트 한 줄 요약 출력 (기본값)")
+    tree_fmt.add_argument("--full", action="store_true", help="전체 중첩 JSON 트리 출력 (snapshot_id/ref 포함)")
 
     # 5. find
     p_find = sub.add_parser("find", help="혼합 UIA/MSAA 검색 사슬 실행 (+ pattern 자동 판정)")
@@ -164,6 +240,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_tq.add_argument("--limit", type=int, default=0)
     p_tq.add_argument("--timeout-ms", type=int, default=60000)
     p_tq.add_argument("--format", dest="fmt", default="json", choices=["json", "csv", "markdown"])
+
+    # 8b. click (approval-gated)
+    p_clk = sub.add_parser("click", help="단일 컨트롤 클릭 (--approve 필수)")
+    _add_selector_opts(p_clk)
+    _add_ctl_opt(p_clk)
+    p_clk.add_argument("--mode", default="auto", choices=["auto", "invoke", "mouse", "double", "right", "toggle", "toolbar"])
+    p_clk.add_argument("--toolbar-button", default="", help="mode=toolbar 시 툴바 버튼 이름")
+    p_clk.add_argument("--timeout-ms", type=int, default=15000)
+    p_clk.add_argument("--allow-message-box", action="store_true")
+    p_clk.add_argument("--approve", action="store_true", help="AMIS UI 상태 변경 실행 승인")
+
+    # 8c. input (approval-gated + --stdin)
+    p_inp = sub.add_parser("input", help="텍스트/키 입력 (--stdin 안전 입력 지원, --approve 필수)")
+    _add_selector_opts(p_inp)
+    _add_ctl_opt(p_inp)
+    inp_src = p_inp.add_mutually_exclusive_group()
+    inp_src.add_argument("--text", default=None, help="입력할 문자열")
+    inp_src.add_argument("--stdin", dest="from_stdin", action="store_true", help="표준입력(stdin)에서 텍스트 읽기")
+    p_inp.add_argument("--keep-trailing-newline", action="store_true", help="--stdin 끝 개행(\\r\\n/\\n) 유지")
+    p_inp.add_argument("--keys", default="", help="쉼표 구분 특수키 (예: Enter 또는 Ctrl+A,Delete)")
+    p_inp.add_argument("--append", action="store_true", help="기존 값 뒤에 이어 쓰기 (replace=False)")
+    p_inp.add_argument("--paste", action="store_true", help="클립보드 붙여넣기 방식 사용")
+    p_inp.add_argument("--key-delay-ms", type=int, default=30)
+    p_inp.add_argument("--timeout-ms", type=int, default=15000)
+    p_inp.add_argument("--allow-message-box", action="store_true")
+    p_inp.add_argument("--approve", action="store_true", help="AMIS UI 상태 변경 실행 승인")
 
     # 9. popups
     p_pop = sub.add_parser("popups", help="소유 WinForms 드롭다운/체크/표 팝업 창 조회")
@@ -219,13 +321,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="미들웨어 긴급중지 트리거 (녹화/하이라이트/실행 세션 즉시 중단)")
 
     # 17. locators
-    p_loc = sub.add_parser("locators", help="검증된 화면 Locator 캐시 조회 (~/.amis_rpa/local/locators/)")
+    p_loc = sub.add_parser("locators", help="검증된 화면 Locator 캐시 조회·Ref 승격 (~/.amis_rpa/local/locators/)")
     loc_sub = p_loc.add_subparsers(dest="loc_action", required=True, metavar="<action>")
     p_loc_ls = loc_sub.add_parser("list", help="화면별 저장된 Locator 목록")
     p_loc_ls.add_argument("screen_code", nargs="?", default=None)
     p_loc_sh = loc_sub.add_parser("show", help="특정 Locator 상세 JSON 출력")
     p_loc_sh.add_argument("screen_code")
     p_loc_sh.add_argument("name")
+    p_loc_pr = loc_sub.add_parser("promote", help="스냅샷 임시 Ref(@sXXXX:eN)를 영구 Locator로 승격·저장")
+    _add_ctl_opt(p_loc_pr)
+    p_loc_pr.add_argument("ref", help="스냅샷 Ref (예: @s1a2b3c4:e5)")
+    p_loc_pr.add_argument("--save", nargs=2, metavar=("SCREEN", "NAME"), default=None, help="승격된 Locator를 로컬 캐시에 저장")
+    p_loc_pr.add_argument("--note", default="", help="저장 시 메모")
+    p_loc_pr.add_argument("--verify", action="store_true", help="실시간 AMIS 화면과 대조(STALE_REF 검증) 후 승격")
 
     # 18. recipes
     p_rec = sub.add_parser("recipes", help="도메인 레시피 조회·상세설명·정적검증 (~/.amis_rpa/local/recipes/)")
@@ -248,6 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--arg", action="append", default=[], metavar="KEY=VALUE", help="레시피 인자 전달 (반복 가능)")
     p_run.add_argument("--args-json", default="", help="JSON 객체로 레시피 인자 전달")
     p_run.add_argument("--args-file", default="", help="JSON 파일에서 레시피 인자 읽기")
+    p_run.add_argument("--args-stdin", action="store_true", help="표준입력(stdin)에서 JSON 인자 객체 읽기")
     p_run.add_argument("--dry-run", action="store_true", help="실행하지 않고 인자 바인딩·승인 필요 여부만 검증")
     p_run.add_argument("--approve", action="store_true", help="read_only=False 상태 변경 레시피 실행 승인")
     p_run.add_argument("--no-bridge", action="store_true", help="미들웨어 브릿지 등록 비활성화")
@@ -273,30 +382,42 @@ def main(argv: Sequence[str]) -> int:
             wins = [asdict(w) for w in amis_rpa.windows(ctl=ctl)]
             _print_json({"ok": True, "count": len(wins), "windows": wins})
             return 0
+        if cmd == "surfaces":
+            data = amis_rpa.surfaces(
+                kind=args.kind or None,
+                popup_max_depth=args.popup_max_depth,
+                popup_max_nodes=args.popup_max_nodes,
+                ctl=ctl,
+            )
+            _print_json({"ok": True, **data})
+            return 0
         if cmd == "tree":
-            sel = _resolve_selector(args, store)
+            target = _resolve_target_arg(args, store)
             data = amis_rpa.tree(
-                sel,
+                target,
                 tree_kind=args.tree_kind,
                 max_depth=args.max_depth,
                 max_nodes=args.max_nodes,
                 prune_tables=not args.no_prune_tables,
                 ctl=ctl,
             )
-            _print_json({"ok": True, "data": data})
+            if args.full:
+                _print_json({"ok": True, "snapshot_id": data.get("snapshot_id", ""), "data": data})
+            else:
+                _print_json({"ok": True, **amis_rpa.format_compact_tree(data, interactive=args.interactive)})
             return 0
         if cmd == "find":
-            sel = _resolve_selector(args, store)
-            _print_json({"ok": True, "data": amis_rpa.find(sel, limit=args.limit, ctl=ctl)})
+            target = _resolve_target_arg(args, store)
+            _print_json({"ok": True, "data": amis_rpa.find(target, limit=args.limit, ctl=ctl)})
             return 0
         if cmd == "read":
-            sel = _resolve_selector(args, store)
-            _print_json({"ok": True, "data": amis_rpa.read(sel, prop=args.prop, timeout_ms=args.timeout_ms, ctl=ctl)})
+            target = _resolve_target_arg(args, store)
+            _print_json({"ok": True, "data": amis_rpa.read(target, prop=args.prop, timeout_ms=args.timeout_ms, ctl=ctl)})
             return 0
         if cmd == "table-read":
-            sel = _resolve_selector(args, store, default_depth_type="TableControl")
+            target = _resolve_target_arg(args, store, default_depth_type="TableControl")
             tbl = amis_rpa.table_read(
-                sel,
+                target,
                 timeout_ms=args.timeout_ms,
                 max_rows=args.max_rows,
                 columns=args.columns or None,
@@ -321,9 +442,9 @@ def main(argv: Sequence[str]) -> int:
             })
             return 0
         if cmd == "table-query":
-            sel = _resolve_selector(args, store, default_depth_type="TableControl")
+            target = _resolve_target_arg(args, store, default_depth_type="TableControl")
             res = amis_rpa.table_query(
-                sel,
+                target,
                 where=args.where,
                 select=args.select or None,
                 unredact_columns=args.unredact_cols or None,
@@ -333,6 +454,75 @@ def main(argv: Sequence[str]) -> int:
                 ctl=ctl,
             )
             print(amis_rpa._format_table_query_cli(res, args.fmt))
+            return 0
+        if cmd == "click":
+            target = _resolve_target_arg(args, store)
+            if not args.approve:
+                raise amis_rpa.ApprovalRequiredError(
+                    "CLI click은 AMIS UI 상태를 변경합니다. 사용자에게 대상/부작용을 확인받은 뒤 --approve를 추가하세요.",
+                    code="approval_required",
+                    command="click",
+                    recipe_info={
+                        "action": "click",
+                        "target": _describe_target_safe(target),
+                        "mode": args.mode,
+                        "toolbar_button": args.toolbar_button or "",
+                    },
+                )
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                res = amis.click(
+                    target,
+                    mode=args.mode,
+                    toolbar_button=args.toolbar_button,
+                    timeout_ms=args.timeout_ms,
+                    allow_message_box=args.allow_message_box,
+                )
+            _print_json({"ok": True, "data": res})
+            return 0
+        if cmd == "input":
+            target = _resolve_target_arg(args, store, required=False)
+            keys_list = [k.strip() for k in args.keys.split(",") if k.strip()] if args.keys else None
+            text_val = args.text
+            if args.from_stdin:
+                raw_stdin = sys.stdin.read()
+                if not args.keep_trailing_newline:
+                    if raw_stdin.endswith("\r\n"):
+                        raw_stdin = raw_stdin[:-2]
+                    elif raw_stdin.endswith("\n"):
+                        raw_stdin = raw_stdin[:-1]
+                text_val = raw_stdin
+            if text_val is None and not keys_list:
+                raise amis_rpa.ProtocolError(
+                    "input에는 --text, --stdin, 또는 --keys 중 하나 이상이 필요합니다.",
+                    code="usage",
+                    command="input",
+                )
+            if not args.approve:
+                raise amis_rpa.ApprovalRequiredError(
+                    "CLI input은 AMIS UI에 텍스트/키를 입력합니다. 사용자에게 대상/부작용을 확인받은 뒤 --approve를 추가하세요.",
+                    code="approval_required",
+                    command="input",
+                    recipe_info={
+                        "action": "input",
+                        "target": _describe_target_safe(target),
+                        "has_text": text_val is not None,
+                        "text_length": len(text_val) if text_val is not None else 0,
+                        "keys": keys_list or [],
+                        "replace": not args.append,
+                    },
+                )
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                res = amis.input(
+                    target,
+                    text=text_val,
+                    keys=keys_list,
+                    replace=not args.append,
+                    paste=args.paste,
+                    key_delay_ms=args.key_delay_ms,
+                    timeout_ms=args.timeout_ms,
+                    allow_message_box=args.allow_message_box,
+                )
+            _print_json({"ok": True, "data": res})
             return 0
         if cmd == "popups":
             _print_json({
@@ -419,8 +609,18 @@ def main(argv: Sequence[str]) -> int:
         if cmd == "locators":
             if args.loc_action == "list":
                 _print_json(store.list_locators(screen_code=args.screen_code))
-            else:
+            elif args.loc_action == "show":
                 _print_json(store.load_locator(args.screen_code, args.name).to_dict())
+            else:
+                res = amis_rpa.promote_ref(
+                    args.ref,
+                    save=tuple(args.save) if args.save else None,
+                    note=args.note,
+                    verify_live=args.verify,
+                    ctl=ctl,
+                    store=store,
+                )
+                _print_json(res)
             return 0
         if cmd == "recipes":
             if args.rec_action == "list":
@@ -442,6 +642,11 @@ def main(argv: Sequence[str]) -> int:
                 params.update(json.loads(Path(args.args_file).read_text(encoding="utf-8")))
             if args.args_json:
                 params.update(json.loads(args.args_json))
+            if args.args_stdin:
+                stdin_obj = json.loads(sys.stdin.read().strip() or "{}")
+                if not isinstance(stdin_obj, dict):
+                    raise amis_rpa.ProtocolError("--args-stdin은 JSON 객체여야 합니다.", code="usage", command="run")
+                params.update(stdin_obj)
             params.update(_parse_arg_pairs(args.arg))
             out = store.run_recipe(
                 args.name,
@@ -462,6 +667,13 @@ def main(argv: Sequence[str]) -> int:
             "hint": "사용자에게 작업 내용/부작용을 확인받은 뒤 `--approve`를 추가해 실행하세요.",
         })
         return 3
+    except amis_rpa.StaleRefError as exc:
+        _print_json({
+            "ok": False,
+            "error": {"code": exc.code or "stale_ref", "message": exc.message},
+            "hint": "UI가 변경되었거나 스냅샷이 만료되었습니다. `amis_rpa.py tree ...`로 새 스냅샷을 취득하세요.",
+        })
+        return 4
     except amis_rpa.AccessDeniedError as exc:
         _print_json({"ok": False, "error": {"code": exc.code or "access_denied", "message": exc.message}})
         return 6

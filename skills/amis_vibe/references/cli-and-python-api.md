@@ -82,20 +82,26 @@
 | `target_not_found` | 1 | `TargetNotFoundError` | 기준 화면·경로·컨트롤 없음 |
 | `action_failed` | 1 | `ActionFailedError` | 패턴/동작/검증 실패 |
 | `timeout` | 1 | `TimeoutError` | 제한시간 초과 |
-| `approval_required` | 3 | `ApprovalRequiredError` | `read_only=False` 레시피를 `--approve` 없이 실행 시도 |
+| `approval_required` | 3 | `ApprovalRequiredError` | CLI `click`/`input` 또는 `read_only=False` 레시피를 `--approve` 없이 실행 시도 |
+| `stale_ref` | 4 | `StaleRefError` | `@sXXXX:eN` 스냅샷 만료/대체 또는 라이브 UI 타입·이름 불일치 (새 `tree` 필요) |
 | `emergency_stop` | — | `EmergencyStoppedError` | 플로팅 툴바 긴급중지로 중단 |
 
 ## 4. 통합 `amis_rpa.py` CLI & 도메인 레시피 실행 (`amis_cli.py`)
 - `python amis_rpa.py --help` / `<command> --help`로 전체 명령과 인자를 조회합니다(`argparse` 기반 단일 진입점).
-- 환경/캐시 점검: `python amis_rpa.py preflight` (`ready`, `blockers`, `status`, `bridge_running`, `cache` 반환)
-- 읽기/탐색: `status`, `windows`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `pick`, `highlight`, `highlight-clear`
+- 환경/표면 점검: `python amis_rpa.py preflight` (`ready`, `blockers`, `status`, `bridge_running`, `cache`), `python amis_rpa.py surfaces [--kind window|popup|message_box]` (창·메시지박스·팝업 통합 조회)
+- 읽기/탐색(`@sXXXX:eN` 지원):
+  - `tree [--screen-code CODE | @ref] [-i|--interactive] [--compact|--full]` (기본 `--compact`, 자동 스냅샷 저장 및 `@sXXXX:eN` 발급; `@eN` 단축형은 `invalid_ref` 차단)
+  - `status`, `windows`, `surfaces`, `find`, `read`, `table-read`, `table-query`, `popups`, `pick`, `highlight`, `highlight-clear`
+- 승인 게이트 단발 쓰기(`--approve` 필수, `--stdin` 안전 입력):
+  - `python amis_rpa.py click <@ref | selector> [--mode auto|...] --approve`
+  - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] --approve` (`--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존)
 - 미들웨어 협업: `bridge start|status|stop`, `interact`, `inbox list|pop|clear`, `stop`
 - 레시피·Locator 캐시 & 실행:
-  - `python amis_rpa.py locators list [SCREEN]` / `show <SCREEN> <NAME>`
+  - `python amis_rpa.py locators list [SCREEN]` / `show <SCREEN> <NAME>` / `promote @sXXXX:eN [--verify] [--save SCREEN NAME] [--note TEXT]`
   - `python amis_rpa.py recipes list [--screen-code CODE] [--read-only]`
   - `python amis_rpa.py recipes describe <NAME>` / `validate <NAME_OR_PATH> [--read-only|--write]`
-  - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--dry-run] [--approve]` (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
+  - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--args-stdin] [--dry-run] [--approve]` (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
 - Python API:
   - `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
-  - `with AmisSession(raw_values=False) as amis:` (앱 메모리 처리 시에만 `raw_values=True`; 브릿지 실행 시 `긴급중지` 감시 자동 연동)
-  - `AmisSession.interact(...)`, `table_query(...)`, `Table.query(...)`, `extract_amis_tables_from_tree(...)`, `AmisSession.read_screen_tables(...)`, `RecipeStore.run_recipe(...)`, `preflight()`
+  - `with AmisSession(raw_values=False) as amis:` (`surfaces()`, `resolve_ref()`, `read_screen_tables()`, `tree(..., save_snapshot=True)` 및 모든 조작 메서드에 `@sXXXX:eN` 직접 전달 가능)
+  - `SnapshotStore`, `format_compact_tree(...)`, `promote_ref(...)`, `surfaces(...)`, `table_query(...)`, `Table.query(...)`, `extract_amis_tables_from_tree(...)`, `RecipeStore.run_recipe(...)`, `preflight()`

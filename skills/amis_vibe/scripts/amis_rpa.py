@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.request
+import uuid
 
 __all__ = [
     "ctl_path",
@@ -33,10 +34,17 @@ __all__ = [
     "StatusInfo",
     "WindowInfo",
     "TableObservation",
+    "SnapshotStore",
     "AmisSession",
     "BridgeClient",
     "RecipeStore",
     "preflight",
+    "SNAPSHOT_TTL_SEC",
+    "is_ref_like",
+    "parse_qualified_ref",
+    "format_compact_tree",
+    "promote_ref",
+    "surfaces",
     "check_no_phi_literals",
     "extract_amis_tables_from_tree",
     "is_phi_column",
@@ -75,6 +83,7 @@ __all__ = [
     "PhiLiteralError",
     "EmergencyStoppedError",
     "ApprovalRequiredError",
+    "StaleRefError",
 ]
 
 ctl_path: Union[str, os.PathLike, None] = None
@@ -147,6 +156,10 @@ class ApprovalRequiredError(AmisRpaError):
         self.recipe_info = recipe_info
 
 
+class StaleRefError(AmisRpaError):
+    pass
+
+
 _ERROR_MAP = {
     "access_denied": AccessDeniedError,
     "amis_not_running": AmisNotRunningError,
@@ -159,6 +172,7 @@ _ERROR_MAP = {
     "internal": ProtocolError,
     "emergency_stop": EmergencyStoppedError,
     "approval_required": ApprovalRequiredError,
+    "stale_ref": StaleRefError,
 }
 
 
@@ -720,6 +734,485 @@ class TableObservation:
     redacted: bool
 
 
+SNAPSHOT_TTL_SEC = 300.0
+_QUALIFIED_REF_RE = re.compile(r"^@(s[0-9a-f]{6,12}):(e[1-9][0-9]*)$", re.IGNORECASE)
+_INTERACTIVE_CONTROL_TYPES = frozenset({
+    "Button",
+    "Edit",
+    "ComboBox",
+    "CheckBox",
+    "RadioButton",
+    "TabItem",
+    "ListItem",
+    "MenuItem",
+    "MenuBar",
+    "SplitButton",
+    "Hyperlink",
+    "TreeItem",
+    "Slider",
+    "Spinner",
+    "Table",
+    "DataGrid",
+    "DataItem",
+})
+
+
+def _get_snapshot_ttl(ttl_sec: Optional[float] = None) -> float:
+    if ttl_sec is not None:
+        return float(ttl_sec)
+    raw = os.environ.get("AMIS_RPA_SNAPSHOT_TTL", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return SNAPSHOT_TTL_SEC
+
+
+def _normalize_control_type(ct: Any) -> str:
+    s = str(ct or "").strip()
+    if len(s) > 7 and s.lower().endswith("control"):
+        return s[:-7]
+    return s
+
+
+def is_ref_like(value: Any) -> bool:
+    """Return True when value looks like a snapshot ref (`@sXXXX:eN` or invalid bare `@eN`)."""
+    return isinstance(value, str) and value.strip().startswith("@")
+
+
+def parse_qualified_ref(ref: str, *, command: str = "ref") -> Tuple[str, str, str]:
+    """Parse and normalize a snapshot-qualified ref `@sXXXX:eN` (rejects bare `@eN`)."""
+    raw = str(ref or "").strip()
+    m = _QUALIFIED_REF_RE.fullmatch(raw)
+    if not m:
+        raise ProtocolError(
+            f"Qualified ref required: @<snapshot_id>:e<N> (bare @eN is not allowed), got {ref!r}",
+            code="invalid_ref",
+            command=command,
+        )
+    snap_id = m.group(1).lower()
+    node_id = m.group(2).lower()
+    return f"@{snap_id}:{node_id}", snap_id, node_id
+
+
+def _is_panel_anchor(norm_ct: str, name: str) -> Optional[str]:
+    """Return full Locator control_type string when node is an AMIS panel anchor."""
+    if not name or name.startswith("[REDACTED"):
+        return None
+    if norm_ct == "Pane" and name.startswith("aPanelControl"):
+        return "PaneControl"
+    if norm_ct == "Custom" and name == "데이터 패널":
+        return "CustomControl"
+    return None
+
+
+def _build_node_selectors(
+    base_selector: Mapping[str, Any],
+    tree_kind: str,
+    node_path: Sequence[int],
+    anchor_stack: Sequence[Tuple[str, str, List[int]]],
+    anchor_counts: Mapping[str, int],
+) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    base_loc = Locator.from_dict(base_selector)
+    exact_loc = base_loc.path(*node_path, tree=tree_kind) if node_path else base_loc
+    exact_sel = exact_loc.to_dict()
+
+    can_anchor = (
+        tree_kind.lower() == "uia"
+        and base_selector.get("scope") == "subwindow"
+        and not base_selector.get("steps")
+        and not base_selector.get("path")
+    )
+    if can_anchor:
+        for anchor_name, anchor_ct, anchor_path in reversed(anchor_stack):
+            if anchor_path and anchor_counts.get(anchor_name, 0) == 1:
+                prom = Locator.from_dict(base_selector).depth(
+                    len(anchor_path),
+                    tree="uia",
+                    control_type=anchor_ct,
+                    name=anchor_name,
+                    name_match="exact",
+                )
+                rel_tail = list(node_path[len(anchor_path):])
+                if rel_tail:
+                    prom = prom.path(*rel_tail, tree="uia")
+                return exact_sel, prom.to_dict(), "panel_anchor"
+
+    return exact_sel, dict(exact_sel), "direct_path"
+
+
+def format_compact_tree(tree_data: Mapping[str, Any], *, interactive: bool = False) -> Dict[str, Any]:
+    """Format an annotated `tree` payload into ultra-compact single-line ref entries."""
+    root = tree_data.get("root")
+    lines: List[str] = []
+    tables: List[Dict[str, Any]] = []
+
+    def _is_interactive_node(node: Mapping[str, Any], norm_ct: str) -> bool:
+        if norm_ct in _INTERACTIVE_CONTROL_TYPES:
+            return True
+        summary = node.get("table_summary")
+        if isinstance(summary, Mapping) and summary.get("is_amis_table") is True:
+            return True
+        pat = node.get("pattern")
+        if isinstance(pat, Mapping) and pat.get("id") not in (None, "", "generic_control", "container", "static_text"):
+            return True
+        return False
+
+    def _walk(node: Any, depth: int) -> None:
+        if not isinstance(node, Mapping):
+            return
+        norm_ct = _normalize_control_type(node.get("control_type", ""))
+        summary = node.get("table_summary")
+        is_amis_tbl = isinstance(summary, Mapping) and summary.get("is_amis_table") is True
+        if is_amis_tbl:
+            tables.append({
+                "ref": node.get("ref", ""),
+                "name": str(node.get("name", "")),
+                "path": [int(x) for x in node.get("path", [])],
+                "row_count": summary.get("row_count"),
+                "columns": list(summary.get("columns", [])),
+            })
+
+        include = (not interactive) or _is_interactive_node(node, norm_ct)
+        if include:
+            indent = "  " * depth
+            ref = str(node.get("ref", "") or "-")
+            name = str(node.get("name", ""))
+            parts = [f"{indent}{ref} [{norm_ct or 'Control'}] {json.dumps(name, ensure_ascii=False)}"]
+            path = node.get("path")
+            if isinstance(path, Sequence) and not isinstance(path, (str, bytes)) and len(path) > 0:
+                parts.append(f"path=[{','.join(str(int(x)) for x in path)}]")
+            if node.get("enabled") is False:
+                parts.append("disabled")
+            if node.get("offscreen") is True:
+                parts.append("offscreen")
+            if node.get("has_value") and node.get("value"):
+                parts.append(f"value={json.dumps(str(node.get('value', '')), ensure_ascii=False)}")
+            if is_amis_tbl:
+                cols = json.dumps(list(summary.get("columns", [])), ensure_ascii=False)
+                parts.append(f"AMIS_TABLE rows={summary.get('row_count')} cols={cols}")
+            elif node.get("table_pruned"):
+                parts.append("TABLE(pruned)")
+            pat = node.get("pattern")
+            if isinstance(pat, Mapping) and pat.get("id") and pat.get("id") != "generic_control":
+                parts.append(f"pattern={pat.get('id')}")
+            lines.append(" ".join(parts))
+
+        for ch in node.get("children", []) or []:
+            _walk(ch, depth + 1)
+
+    _walk(root, 0)
+    return {
+        "snapshot_id": str(tree_data.get("snapshot_id", "")),
+        "scope_key": str(tree_data.get("scope_key", "")),
+        "interactive_only": bool(interactive),
+        "node_count": len(lines),
+        "total_visited": int(tree_data.get("visited", len(lines))),
+        "tables_pruned": int(tree_data.get("tables_pruned", 0)),
+        "truncated": bool(tree_data.get("truncated", False)),
+        "lines": lines,
+        "tables": tables,
+    }
+
+
+class SnapshotStore:
+    """Short-lived snapshot index storing `@snapshot_id:eN` refs under ~/.amis_rpa/local/snapshots/."""
+
+    MAX_SNAPSHOTS = 12
+
+    def __init__(self, root: Union[str, os.PathLike, None] = None) -> None:
+        base = RecipeStore(root).snapshots_dir
+        self.dir = base
+        self.index_path = base / "index.json"
+
+    @staticmethod
+    def scope_key_for(base_selector: Mapping[str, Any], tree_kind: str = "uia") -> str:
+        key_obj = {
+            "scope": str(base_selector.get("scope", "root")),
+            "screen_code": str(base_selector.get("screen_code", "")),
+            "window_name": str(base_selector.get("window_name", "")),
+            "popup": bool(base_selector.get("popup", False)),
+            "path": list(base_selector.get("path", [])),
+            "steps": list(base_selector.get("steps", [])),
+            "tree": str(tree_kind or "uia").lower(),
+        }
+        return json.dumps(key_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    def _load_index(self) -> Dict[str, Any]:
+        if not self.index_path.is_file():
+            return {"latest_by_scope": {}, "history": []}
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("latest_by_scope", {})
+                data.setdefault("history", [])
+                return data
+        except Exception:
+            pass
+        return {"latest_by_scope": {}, "history": []}
+
+    def _save_index(self, index: Mapping[str, Any]) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def save_from_tree(
+        self,
+        tree_data: Dict[str, Any],
+        base_selector: Mapping[str, Any],
+        *,
+        tree_kind: str = "uia",
+        ttl_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        root = tree_data.get("root")
+        if not isinstance(root, dict):
+            return {}
+
+        anchor_counts: Dict[str, int] = {}
+
+        def _count_anchors(node: Any) -> None:
+            if not isinstance(node, Mapping):
+                return
+            norm_ct = _normalize_control_type(node.get("control_type", ""))
+            name = str(node.get("name", ""))
+            if _is_panel_anchor(norm_ct, name):
+                anchor_counts[name] = anchor_counts.get(name, 0) + 1
+            for ch in node.get("children", []) or []:
+                _count_anchors(ch)
+
+        _count_anchors(root)
+
+        snap_id = "s" + uuid.uuid4().hex[:8]
+        scope_key = self.scope_key_for(base_selector, tree_kind)
+        refs: Dict[str, Dict[str, Any]] = {}
+        counter = 0
+
+        def _assign(node: Any, anchor_stack: List[Tuple[str, str, List[int]]]) -> None:
+            nonlocal counter
+            if not isinstance(node, dict):
+                return
+            counter += 1
+            ref_id = f"@{snap_id}:e{counter}"
+            node["ref"] = ref_id
+
+            norm_ct = _normalize_control_type(node.get("control_type", ""))
+            name = str(node.get("name", ""))
+            node_path = [int(x) for x in node.get("path", [])]
+            anchor_ct = _is_panel_anchor(norm_ct, name)
+            next_stack = anchor_stack + ([(name, anchor_ct, node_path)] if anchor_ct else [])
+
+            exact_sel, prom_loc, strategy = _build_node_selectors(
+                base_selector, tree_kind, node_path, next_stack, anchor_counts
+            )
+            entry: Dict[str, Any] = {
+                "ref": ref_id,
+                "path": node_path,
+                "control_type": norm_ct,
+                "name": name,
+                "name_redacted": name.startswith("[REDACTED"),
+                "has_value": bool(node.get("has_value", False)),
+                "value": str(node.get("value", "")),
+                "enabled": bool(node.get("enabled", True)),
+                "offscreen": bool(node.get("offscreen", False)),
+                "selector": exact_sel,
+                "promoted_locator": prom_loc,
+                "anchor_strategy": strategy,
+                "panel_anchors": [a[0] for a in next_stack],
+            }
+            if isinstance(node.get("pattern"), Mapping):
+                entry["pattern"] = dict(node["pattern"])
+            if isinstance(node.get("table_summary"), Mapping):
+                entry["table_summary"] = dict(node["table_summary"])
+            refs[ref_id] = entry
+
+            for ch in node.get("children", []) or []:
+                _assign(ch, next_stack)
+
+        _assign(root, [])
+        effective_ttl = _get_snapshot_ttl(ttl_sec)
+        created_at = time.time()
+        snap_doc = {
+            "snapshot_id": snap_id,
+            "scope_key": scope_key,
+            "tree": str(tree_kind or "uia").lower(),
+            "base_selector": dict(base_selector),
+            "created_at": created_at,
+            "ttl_sec": effective_ttl,
+            "ref_count": len(refs),
+            "refs": refs,
+        }
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / f"{snap_id}.json").write_text(
+            json.dumps(snap_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+        index = self._load_index()
+        index["latest_by_scope"][scope_key] = snap_id
+        history = [h for h in index.get("history", []) if h != snap_id]
+        history.append(snap_id)
+        while len(history) > self.MAX_SNAPSHOTS:
+            old_id = history.pop(0)
+            old_path = self.dir / f"{old_id}.json"
+            if old_path.is_file():
+                try:
+                    old_path.unlink()
+                except OSError:
+                    pass
+        index["history"] = history
+        self._save_index(index)
+
+        tree_data["snapshot_id"] = snap_id
+        tree_data["scope_key"] = scope_key
+        return snap_doc
+
+    def load_snapshot(self, snapshot_id: str) -> Optional[Dict[str, Any]]:
+        path = self.dir / f"{snapshot_id}.json"
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def lookup_ref(
+        self,
+        ref: str,
+        *,
+        command: str = "ref",
+        now: Optional[float] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        canonical_ref, snap_id, _ = parse_qualified_ref(ref, command=command)
+        snap = self.load_snapshot(snap_id)
+        if snap is None:
+            raise StaleRefError(
+                f"스냅샷 '{snap_id}'를 찾을 수 없습니다. `tree` 명령으로 새 스냅샷을 취득하세요.",
+                code="stale_ref",
+                command=command,
+            )
+
+        index = self._load_index()
+        scope_key = str(snap.get("scope_key", ""))
+        latest = index.get("latest_by_scope", {}).get(scope_key)
+        if latest and latest != snap_id:
+            raise StaleRefError(
+                f"스냅샷 '{snap_id}'가 같은 화면의 최신 스냅샷('{latest}')으로 대체되었습니다. 새 ref를 사용하세요.",
+                code="stale_ref",
+                command=command,
+            )
+
+        cur_now = time.time() if now is None else now
+        ttl = float(snap.get("ttl_sec", _get_snapshot_ttl()))
+        created_at = float(snap.get("created_at", 0.0))
+        if ttl > 0 and (cur_now - created_at) > ttl:
+            raise StaleRefError(
+                f"스냅샷 '{snap_id}'가 만료되었습니다 (TTL {int(ttl)}초 초과). `tree` 명령으로 새 스냅샷을 취득하세요.",
+                code="stale_ref",
+                command=command,
+            )
+
+        entry = snap.get("refs", {}).get(canonical_ref)
+        if not isinstance(entry, dict):
+            raise StaleRefError(
+                f"스냅샷 '{snap_id}' 안에 참조 '{canonical_ref}'가 없습니다.",
+                code="stale_ref",
+                command=command,
+            )
+        return snap, entry
+
+
+def _verify_ref_live(
+    find_fn: Any,
+    canonical_ref: str,
+    entry: Mapping[str, Any],
+    *,
+    read_fn: Any = None,
+    command: str = "ref",
+) -> Dict[str, Any]:
+    """Verify ref against live UIA/MSAA target (control_type & non-redacted name match)."""
+    sel = entry.get("selector", {})
+    has_chain = bool(sel.get("path") or sel.get("steps"))
+    if not has_chain:
+        if read_fn is None:
+            return {"control_type": entry.get("control_type", ""), "name": entry.get("name", "")}
+        try:
+            live = read_fn(sel)
+        except (TargetNotFoundError, AmbiguousTargetError) as exc:
+            raise StaleRefError(
+                f"대상 {canonical_ref}가 현재 화면에서 더 이상 유효하지 않습니다: {exc.message}",
+                code="stale_ref",
+                command=command,
+            ) from exc
+        exp_name = str(entry.get("name", ""))
+        exp_ct = _normalize_control_type(entry.get("control_type", ""))
+        live_name = str(live.get("name", ""))
+        if (
+            exp_name
+            and not entry.get("name_redacted")
+            and not exp_name.startswith("[REDACTED")
+            and exp_ct not in ("Edit", "Document", "DataItem")
+            and live_name != exp_name
+        ):
+            raise StaleRefError(
+                f"대상 {canonical_ref}의 이름이 변경되었습니다 ({exp_name!r} -> {live_name!r}). 새 `tree` 스냅샷을 취득하세요.",
+                code="stale_ref",
+                command=command,
+            )
+        return live
+
+    try:
+        res = find_fn(sel, 2)
+    except TargetNotFoundError as exc:
+        raise StaleRefError(
+            f"대상 {canonical_ref}가 현재 화면에서 사라졌습니다: {exc.message}",
+            code="stale_ref",
+            command=command,
+        ) from exc
+    except AmbiguousTargetError as exc:
+        raise StaleRefError(
+            f"대상 {canonical_ref}가 현재 화면에서 모호해졌습니다: {exc.message}",
+            code="stale_ref",
+            command=command,
+        ) from exc
+
+    samples = res.get("samples") or []
+    total = int(res.get("total_count", len(samples)))
+    if total == 0 or not samples:
+        raise StaleRefError(
+            f"대상 {canonical_ref}가 현재 화면에 존재하지 않습니다. 새 `tree` 스냅샷을 취득하세요.",
+            code="stale_ref",
+            command=command,
+        )
+    if total > 1:
+        raise StaleRefError(
+            f"대상 {canonical_ref}가 현재 화면에서 {total}개로 모호해졌습니다.",
+            code="stale_ref",
+            command=command,
+        )
+
+    live = samples[0]
+    exp_ct = _normalize_control_type(entry.get("control_type", ""))
+    live_ct = _normalize_control_type(live.get("control_type", ""))
+    if exp_ct and live_ct and exp_ct.lower() != live_ct.lower():
+        raise StaleRefError(
+            f"대상 {canonical_ref}의 컨트롤 타입이 변경되었습니다 ({exp_ct} -> {live_ct}). 새 `tree` 스냅샷을 취득하세요.",
+            code="stale_ref",
+            command=command,
+        )
+
+    exp_name = str(entry.get("name", ""))
+    live_name = str(live.get("name", ""))
+    if (
+        exp_name
+        and not entry.get("name_redacted")
+        and not exp_name.startswith("[REDACTED")
+        and exp_ct not in ("Edit", "Document", "DataItem")
+        and live_name != exp_name
+    ):
+        raise StaleRefError(
+            f"대상 {canonical_ref}의 이름이 변경되었습니다 ({exp_name!r} -> {live_name!r}). 새 `tree` 스냅샷을 취득하세요.",
+            code="stale_ref",
+            command=command,
+        )
+    return live
+
+
 def _coerce_selector(selector: Union[Locator, Mapping[str, Any]]) -> Dict[str, Any]:
     if isinstance(selector, Locator):
         return selector.to_dict()
@@ -990,20 +1483,64 @@ class AmisSession:
             for w in d.get("windows", [])
         ]
 
+    def resolve_ref(
+        self,
+        ref: str,
+        *,
+        verify_live: bool = True,
+        command: str = "ref",
+        store: Optional[SnapshotStore] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        snap_store = store or SnapshotStore()
+        snap, entry = snap_store.lookup_ref(ref, command=command, now=now)
+        live: Optional[Dict[str, Any]] = None
+        if verify_live:
+            live = _verify_ref_live(
+                lambda sel, limit=2: self.find(sel, limit=limit),
+                entry["ref"],
+                entry,
+                read_fn=lambda sel: self.read(sel, prop="name", timeout_ms=3000),
+                command=command,
+            )
+        return {
+            "ref": entry["ref"],
+            "snapshot_id": snap["snapshot_id"],
+            "entry": entry,
+            "selector": dict(entry["selector"]),
+            "promoted_locator": dict(entry.get("promoted_locator", entry["selector"])),
+            "anchor_strategy": str(entry.get("anchor_strategy", "direct_path")),
+            "live": live,
+        }
+
+    def _resolve_target(
+        self,
+        selector: Union[str, Locator, Mapping[str, Any]],
+        *,
+        command: str,
+        verify_ref: bool = True,
+    ) -> Dict[str, Any]:
+        if is_ref_like(selector):
+            return self.resolve_ref(str(selector), verify_live=verify_ref, command=command)["selector"]
+        return _coerce_selector(selector)
+
     def tree(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         tree_kind: str = "uia",
         max_depth: int = 3,
         max_nodes: int = 200,
         prune_tables: bool = True,
+        save_snapshot: bool = True,
+        snapshot_store: Optional[SnapshotStore] = None,
         raw: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        return self.request(
+        resolved_sel = self._resolve_target(selector, command="tree")
+        data = self.request(
             "tree",
             {
-                "selector": _coerce_selector(selector),
+                "selector": resolved_sel,
                 "tree": tree_kind,
                 "max_depth": max_depth,
                 "max_nodes": max_nodes,
@@ -1011,6 +1548,9 @@ class AmisSession:
             },
             raw=raw,
         )["data"]
+        if save_snapshot and isinstance(data, dict) and isinstance(data.get("root"), dict):
+            (snapshot_store or SnapshotStore()).save_from_tree(data, resolved_sel, tree_kind=tree_kind)
+        return data
 
     def read_screen_tables(
         self,
@@ -1047,34 +1587,36 @@ class AmisSession:
 
     def find(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         limit: int = 20,
         raw: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        resolved_sel = self._resolve_target(selector, command="find")
         return self.request(
             "find",
-            {"selector": _coerce_selector(selector), "limit": limit},
+            {"selector": resolved_sel, "limit": limit},
             raw=raw,
         )["data"]
 
     def read(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         prop: str = "both",
         timeout_ms: int = 5000,
         raw: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        resolved_sel = self._resolve_target(selector, command="read")
         return self.request(
             "read",
-            {"selector": _coerce_selector(selector), "property": prop, "timeout_ms": timeout_ms},
+            {"selector": resolved_sel, "property": prop, "timeout_ms": timeout_ms},
             raw=raw,
         )["data"]
 
     def table_read(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         timeout_ms: int = 60000,
         max_rows: int = 0,
@@ -1083,7 +1625,7 @@ class AmisSession:
         raw: Optional[bool] = None,
     ) -> Table:
         params: Dict[str, Any] = {
-            "selector": _coerce_selector(selector),
+            "selector": self._resolve_target(selector, command="table-read"),
             "timeout_ms": timeout_ms,
         }
         if max_rows > 0:
@@ -1099,7 +1641,7 @@ class AmisSession:
 
     def table_query(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]] = (),
         select: Union[str, Sequence[str], None] = None,
@@ -1124,7 +1666,7 @@ class AmisSession:
 
     def table_observe(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         flags: Sequence[str] = ("row_count", "first_row", "row_exists"),
         timeout_ms: int = 5000,
@@ -1132,7 +1674,7 @@ class AmisSession:
     ) -> TableObservation:
         res = self.request(
             "table-observe",
-            {"selector": _coerce_selector(selector), "flags": list(flags), "timeout_ms": timeout_ms},
+            {"selector": self._resolve_target(selector, command="table-observe"), "flags": list(flags), "timeout_ms": timeout_ms},
             raw=raw,
         )
         d = res["data"]
@@ -1145,17 +1687,18 @@ class AmisSession:
 
     def wait_table_change(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         before: Optional[TableObservation] = None,
         timeout: float = 10.0,
         poll_interval: float = 0.25,
         allow_empty: bool = False,
     ) -> TableObservation:
+        resolved_sel = self._resolve_target(selector, command="wait_table_change")
         deadline = time.monotonic() + timeout
         last_obs: Optional[TableObservation] = None
         while time.monotonic() < deadline:
-            obs = self.table_observe(selector, raw=True)
+            obs = self.table_observe(resolved_sel, raw=True)
             last_obs = obs
             if before is None:
                 if obs.first_exists or (allow_empty and obs.rows == 0):
@@ -1185,12 +1728,81 @@ class AmisSession:
             params["window_name"] = window_name
         return self.request("popups", params, raw=raw)["data"]
 
+    def surfaces(
+        self,
+        *,
+        kind: Optional[str] = None,
+        popup_max_depth: int = 2,
+        popup_max_nodes: int = 80,
+    ) -> Dict[str, Any]:
+        """Return unified active AMIS windows, modal message boxes, and open WinForms popups."""
+        st = self.status()
+        items: List[Dict[str, Any]] = []
+        warnings: List[str] = list(st.warnings)
+
+        if st.pending_message_box is True:
+            items.append({
+                "kind": "message_box",
+                "name": "AMessageBox",
+                "blocking": True,
+                "selector": {"scope": "root", "popup": False},
+            })
+
+        if st.amis_running and st.uipi_ok:
+            try:
+                for w in self.windows():
+                    items.append({
+                        "kind": "window",
+                        "screen_code": w.screen_code,
+                        "name": w.name,
+                        "path": list(w.path),
+                        "enabled": w.enabled,
+                        "offscreen": w.offscreen,
+                        "selector": (
+                            Locator.screen(w.screen_code).to_dict()
+                            if w.screen_code
+                            else Locator.window(w.name).to_dict()
+                        ),
+                    })
+            except AmisRpaError as exc:
+                warnings.append(f"windows 조회 건너뜀: {exc.message}")
+
+            try:
+                pop = self.popups(max_depth=popup_max_depth, max_nodes=popup_max_nodes)
+                if pop.get("open"):
+                    p_tree = pop.get("tree") if isinstance(pop.get("tree"), Mapping) else {}
+                    items.append({
+                        "kind": "popup",
+                        "hwnd": str(pop.get("hwnd", "")),
+                        "name": str(p_tree.get("name", "")),
+                        "control_type": _normalize_control_type(p_tree.get("control_type", "")),
+                        "confirm_button": bool(pop.get("confirm_button", False)),
+                        "truncated": bool(pop.get("truncated", False)),
+                        "selector": {"scope": "root", "popup": True},
+                    })
+            except AmisRpaError as exc:
+                warnings.append(f"popups 조회 건너뜀: {exc.message}")
+
+        if kind:
+            k_norm = kind.strip().lower()
+            items = [s for s in items if s.get("kind") == k_norm]
+
+        return {
+            "amis_running": st.amis_running,
+            "uipi_ok": st.uipi_ok,
+            "desktop_is_default": st.desktop_is_default,
+            "pending_message_box": st.pending_message_box,
+            "count": len(items),
+            "surfaces": items,
+            "warnings": warnings,
+        }
+
     def open_window(self, screen_code: str, *, timeout_ms: int = 15000) -> Dict[str, Any]:
         return self.request("open-window", {"screen_code": screen_code, "timeout_ms": timeout_ms})["data"]
 
     def click(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         *,
         mode: str = "auto",
         toolbar_button: str = "",
@@ -1198,7 +1810,7 @@ class AmisSession:
         allow_message_box: bool = False,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
-            "selector": _coerce_selector(selector),
+            "selector": self._resolve_target(selector, command="click"),
             "mode": mode,
             "timeout_ms": timeout_ms,
             "allow_message_box": allow_message_box,
@@ -1209,7 +1821,7 @@ class AmisSession:
 
     def input(
         self,
-        selector: Optional[Union[Locator, Mapping[str, Any]]] = None,
+        selector: Union[str, Locator, Mapping[str, Any], None] = None,
         *,
         text: Optional[str] = None,
         keys: Optional[Sequence[str]] = None,
@@ -1227,7 +1839,7 @@ class AmisSession:
             "allow_message_box": allow_message_box,
         }
         if selector is not None:
-            params["selector"] = _coerce_selector(selector)
+            params["selector"] = self._resolve_target(selector, command="input")
         if text is not None:
             params["text"] = text
         if keys is not None:
@@ -1236,7 +1848,7 @@ class AmisSession:
 
     def dropdown(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         indexes: Union[int, Sequence[int]],
         *,
         mode: Optional[str] = None,
@@ -1250,7 +1862,7 @@ class AmisSession:
     ) -> Dict[str, Any]:
         idx_list = [indexes] if isinstance(indexes, int) else list(indexes)
         params: Dict[str, Any] = {
-            "selector": _coerce_selector(selector),
+            "selector": self._resolve_target(selector, command="dropdown"),
             "indexes": idx_list,
             "confirm_key": confirm_key,
             "open_delay_ms": open_delay_ms,
@@ -1267,7 +1879,7 @@ class AmisSession:
 
     def popup_check(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         item_name: str,
         *,
         state: str = "check",
@@ -1277,7 +1889,7 @@ class AmisSession:
         allow_message_box: bool = False,
     ) -> Dict[str, Any]:
         params: Dict[str, Any] = {
-            "selector": _coerce_selector(selector),
+            "selector": self._resolve_target(selector, command="popup-check"),
             "item_name": item_name,
             "state": state,
             "popup_check_index": popup_check_index,
@@ -1290,7 +1902,7 @@ class AmisSession:
 
     def popup_row(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         value: str,
         *,
         row_index: int = -1,
@@ -1301,7 +1913,7 @@ class AmisSession:
         return self.request(
             "popup-row",
             {
-                "selector": _coerce_selector(selector),
+                "selector": self._resolve_target(selector, command="popup-row"),
                 "value": value,
                 "row_index": row_index,
                 "confirm_delay_ms": confirm_delay_ms,
@@ -1312,7 +1924,7 @@ class AmisSession:
 
     def table_click_row(
         self,
-        selector: Union[Locator, Mapping[str, Any]],
+        selector: Union[str, Locator, Mapping[str, Any]],
         ordinal: int,
         expected: Sequence[Mapping[str, Any]],
         *,
@@ -1321,7 +1933,7 @@ class AmisSession:
         return self.request(
             "table-click-row",
             {
-                "selector": _coerce_selector(selector),
+                "selector": self._resolve_target(selector, command="table-click-row"),
                 "ordinal": ordinal,
                 "expected": [dict(e) for e in expected],
                 "allow_message_box": allow_message_box,
@@ -1477,19 +2089,34 @@ def extract_amis_tables_from_tree(tree_data: Mapping[str, Any]) -> List[Dict[str
 
 
 def tree(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     tree_kind: str = "uia",
     max_depth: int = 3,
     max_nodes: int = 200,
     prune_tables: bool = True,
+    save_snapshot: bool = True,
+    snapshot_store: Optional[SnapshotStore] = None,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Dict[str, Any]:
-    return run_once(
+    if is_ref_like(selector):
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=False) as amis:
+            return amis.tree(
+                selector,
+                tree_kind=tree_kind,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                prune_tables=prune_tables,
+                save_snapshot=save_snapshot,
+                snapshot_store=snapshot_store,
+                raw=raw_values,
+            )
+    sel = _coerce_selector(selector)
+    data = run_once(
         "tree",
         {
-            "selector": _coerce_selector(selector),
+            "selector": sel,
             "tree": tree_kind,
             "max_depth": max_depth,
             "max_nodes": max_nodes,
@@ -1498,15 +2125,21 @@ def tree(
         ctl=ctl,
         raw_values=raw_values,
     )["data"]
+    if save_snapshot and isinstance(data, dict) and isinstance(data.get("root"), dict):
+        (snapshot_store or SnapshotStore()).save_from_tree(data, sel, tree_kind=tree_kind)
+    return data
 
 
 def find(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     limit: int = 20,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Dict[str, Any]:
+    if is_ref_like(selector):
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=False) as amis:
+            return amis.find(selector, limit=limit, raw=raw_values)
     return run_once(
         "find",
         {"selector": _coerce_selector(selector), "limit": limit},
@@ -1516,13 +2149,16 @@ def find(
 
 
 def read(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     prop: str = "both",
     timeout_ms: int = 5000,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Dict[str, Any]:
+    if is_ref_like(selector):
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=False) as amis:
+            return amis.read(selector, prop=prop, timeout_ms=timeout_ms, raw=raw_values)
     return run_once(
         "read",
         {"selector": _coerce_selector(selector), "property": prop, "timeout_ms": timeout_ms},
@@ -1532,7 +2168,7 @@ def read(
 
 
 def table_read(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     timeout_ms: int = 60000,
     max_rows: int = 0,
@@ -1541,6 +2177,16 @@ def table_read(
     raw_values: bool = False,
     ctl: Any = None,
 ) -> Table:
+    if is_ref_like(selector):
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=False) as amis:
+            return amis.table_read(
+                selector,
+                timeout_ms=timeout_ms,
+                max_rows=max_rows,
+                columns=columns,
+                unredact_columns=unredact_columns,
+                raw=raw_values,
+            )
     params: Dict[str, Any] = {"selector": _coerce_selector(selector), "timeout_ms": timeout_ms}
     if max_rows > 0:
         params["max_rows"] = max_rows
@@ -1555,7 +2201,7 @@ def table_read(
 
 
 def table_query(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     where: Union[str, Sequence[Union[str, Tuple[str, str, str]]]] = (),
     select: Union[str, Sequence[str], None] = None,
@@ -1582,13 +2228,16 @@ def table_query(
 
 
 def table_observe(
-    selector: Union[Locator, Mapping[str, Any]],
+    selector: Union[str, Locator, Mapping[str, Any]],
     *,
     flags: Sequence[str] = ("row_count", "first_row", "row_exists"),
     timeout_ms: int = 5000,
     raw_values: bool = False,
     ctl: Any = None,
 ) -> TableObservation:
+    if is_ref_like(selector):
+        with AmisSession(ctl, raw_values=raw_values, use_bridge=False) as amis:
+            return amis.table_observe(selector, flags=flags, timeout_ms=timeout_ms, raw=raw_values)
     res = run_once(
         "table-observe",
         {"selector": _coerce_selector(selector), "flags": list(flags), "timeout_ms": timeout_ms},
@@ -1602,6 +2251,74 @@ def table_observe(
         first_value=str(d.get("first_value", "")),
         redacted=bool(res.get("redacted", True)),
     )
+
+
+def surfaces(
+    *,
+    kind: Optional[str] = None,
+    popup_max_depth: int = 2,
+    popup_max_nodes: int = 80,
+    ctl: Any = None,
+) -> Dict[str, Any]:
+    """Return unified active AMIS windows, modal AMessageBox state, and open popups in one session."""
+    with AmisSession(ctl, use_bridge=False) as amis:
+        return amis.surfaces(
+            kind=kind,
+            popup_max_depth=popup_max_depth,
+            popup_max_nodes=popup_max_nodes,
+        )
+
+
+def promote_ref(
+    ref: str,
+    *,
+    save: Optional[Tuple[str, str]] = None,
+    note: str = "",
+    verify_live: bool = False,
+    ctl: Any = None,
+    store: Optional["RecipeStore"] = None,
+) -> Dict[str, Any]:
+    """Promote an ephemeral `@snapshot_id:eN` ref to a durable Locator (and optionally save to RecipeStore)."""
+    recipe_store = store or RecipeStore()
+    snap_store = SnapshotStore(recipe_store.root)
+    if verify_live:
+        with AmisSession(ctl, use_bridge=False) as amis:
+            resolved = amis.resolve_ref(ref, verify_live=True, command="locators", store=snap_store)
+        entry = resolved["entry"]
+        snap_id = resolved["snapshot_id"]
+    else:
+        snap, entry = snap_store.lookup_ref(ref, command="locators")
+        snap_id = snap["snapshot_id"]
+
+    promoted = dict(entry.get("promoted_locator") or entry["selector"])
+    out: Dict[str, Any] = {
+        "ok": True,
+        "ref": entry["ref"],
+        "snapshot_id": snap_id,
+        "anchor_strategy": entry.get("anchor_strategy", "direct_path"),
+        "panel_anchors": list(entry.get("panel_anchors", [])),
+        "control_type": entry.get("control_type", ""),
+        "name": entry.get("name", ""),
+        "verified_live": bool(verify_live),
+        "locator": promoted,
+        "exact_selector": dict(entry["selector"]),
+    }
+    if save is not None:
+        screen_code, name = save
+        effective_screen = screen_code or str(promoted.get("screen_code", ""))
+        if not effective_screen:
+            raise ProtocolError(
+                "로케이터 저장에는 screen_code가 필요합니다.",
+                code="usage",
+                command="locators",
+            )
+        saved_path = recipe_store.save_locator(effective_screen, name, promoted, note=note)
+        out["saved"] = {
+            "screen_code": effective_screen,
+            "name": name,
+            "path": str(saved_path),
+        }
+    return out
 
 
 def popups(
@@ -1698,12 +2415,14 @@ class RecipeStore:
         self.locators_dir = base / "locators"
         self.recipes_dir = base / "recipes"
         self.scratch_dir = base / "scratch"
+        self.snapshots_dir = base / "snapshots"
         self.index_path = self.recipes_dir / "index.json"
 
     def ensure_dirs(self) -> None:
         self.locators_dir.mkdir(parents=True, exist_ok=True)
         self.recipes_dir.mkdir(parents=True, exist_ok=True)
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
 
     # -- Locators --
 
