@@ -15,7 +15,7 @@
       <span id="inboxBadge" class="inbox-badge hidden">0</span>
     </div>
     <button id="pillPickBtn" class="btn btn-soft btn-xs" title="AMIS 화면 요소 찍기 / 시퀀스 녹화">요소 찍기</button>
-    <button id="pillStopBtn" class="btn btn-danger btn-xs" title="진행 중인 작업·녹화·테두리 즉시 중단">■ 중지</button>
+    <button id="pillStopBtn" class="btn btn-emergency btn-xs" title="진행 중인 작업·녹화·테두리 즉시 중단">■ 중지</button>
   </div>
 
   <!-- Expanded interactive middleware card -->
@@ -28,7 +28,7 @@
       </div>
       <div class="header-actions">
         <button id="collapseBtn" class="btn btn-ghost btn-xs" title="툴바 접기">—</button>
-        <button id="cardStopBtn" class="btn btn-danger btn-xs" title="긴급 중지">■ 긴급중지</button>
+        <button id="cardStopBtn" class="btn btn-emergency btn-xs" title="긴급 중지">■ 긴급중지</button>
       </div>
     </header>
 
@@ -45,31 +45,38 @@
         </div>
       </section>
 
-      <!-- Pick / Sequence / Pre-capture Panel -->
+      <!-- Pick / Sequence / Pre-capture / History Panel -->
       <section id="recordPanel" class="panel hidden">
-        <div id="recordPromptBanner" class="question-box compact hidden"></div>
-
-        <div class="seg-row">
-          <button id="modeBlockBtn" class="seg-btn active" title="클릭을 가로채 AMIS 버튼이 실제로 눌리지 않게 보호합니다">
-            지정 모드 (차단·안전)
+        <div class="seg-row" role="tablist">
+          <button id="modeBlockBtn" class="seg-btn active" role="tab" title="클릭을 가로채 AMIS 버튼이 실제로 눌리지 않게 보호합니다">
+            클릭하여 질문
           </button>
-          <button id="modePassBtn" class="seg-btn" title="클릭과 키입력이 실제 AMIS에 전달되어 팝업/메뉴 흐름을 녹화합니다">
-            실행하며 녹화 (통과)
+          <button id="modePassBtn" class="seg-btn" role="tab" title="클릭과 키입력이 실제 AMIS에 전달되어 팝업/메뉴 흐름을 녹화합니다">
+            과정 전체 보여주기
+          </button>
+          <button id="historyTabBtn" class="seg-btn" role="tab" title="지난 프롬프트를 불러오거나 추가 설명만 바꿔 재사용합니다">
+            히스토리 <span id="historyCountBadge" class="tab-count hidden">0</span>
           </button>
         </div>
 
-        <div class="record-bar">
-          <label id="captureKeysLabel" class="chk-label" title="통과 모드에서 키보드 입력 길이·형태만 마스킹해 기록">
-            <input type="checkbox" id="captureKeysChk" checked />
-            <span>키보드 입력 포함</span>
-          </label>
-          <div class="record-ctrl">
+        <div id="captureWorkspace" class="capture-workspace">
+          <div id="recordPromptBanner" class="question-box compact hidden"></div>
+
+          <div class="record-bar">
             <span id="recordLiveLabel" class="live-pill off">대기</span>
-            <button id="toggleRecordBtn" class="btn btn-soft btn-xs">녹화 시작</button>
+            <button id="toggleRecordBtn" class="btn btn-record-lg btn-record-start">녹화</button>
           </div>
+
+          <div id="itemsList" class="items-list"></div>
         </div>
 
-        <div id="itemsList" class="items-list"></div>
+        <div id="historyPanel" class="history-panel hidden">
+          <div class="history-header">
+            <span class="history-title">최근 프롬프트</span>
+            <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-xs hidden">전체 비우기</button>
+          </div>
+          <div id="historyList" class="history-list"></div>
+        </div>
       </section>
 
       <!-- Shared Context Note (available in both choice and record modes) -->

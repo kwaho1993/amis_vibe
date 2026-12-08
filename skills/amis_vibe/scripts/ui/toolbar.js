@@ -14,6 +14,10 @@
   let appState = null;
   let uiExpanded = false;
   let toastTimer = null;
+  let activeTab = "capture"; // "capture" | "history"
+  let historyEntries = [];
+  let loadedHistoryVersion = -1;
+  let inlineEditId = null;
 
   const el = (id) => document.getElementById(id);
 
@@ -60,8 +64,7 @@
     return { cls: "idle", text: "대기중" };
   }
 
-  function insertChipAtCursor(tokenText) {
-    const ta = el("noteInput");
+  function insertTextAtCursor(ta, tokenText) {
     const start = ta.selectionStart ?? ta.value.length;
     const end = ta.selectionEnd ?? ta.value.length;
     const before = ta.value.slice(0, start);
@@ -72,6 +75,10 @@
     const pos = start + inserted.length;
     ta.focus();
     ta.setSelectionRange(pos, pos);
+  }
+
+  function insertChipAtCursor(tokenText) {
+    insertTextAtCursor(el("noteInput"), tokenText);
   }
 
   function renderChoiceOptions(prompt) {
@@ -221,6 +228,212 @@
     });
   }
 
+  function formatHistoryTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+  }
+
+  function renderHistoryList(entries) {
+    const list = el("historyList");
+    list.innerHTML = "";
+    el("clearHistoryBtn").classList.toggle("hidden", entries.length === 0);
+
+    if (entries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-box";
+      empty.textContent = "저장된 프롬프트 히스토리가 없습니다. 요소를 캡처해 '프롬프트 복사'를 누르면 여기에 기록됩니다.";
+      list.appendChild(empty);
+      return;
+    }
+
+    entries.forEach((entry) => {
+      const card = document.createElement("div");
+      card.className = "history-card";
+
+      const top = document.createElement("div");
+      top.className = "history-top";
+
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+
+      const idSpan = document.createElement("span");
+      idSpan.className = "history-id";
+      idSpan.textContent = `#${entry.id || ""}`;
+      meta.appendChild(idSpan);
+
+      const modeTag = document.createElement("span");
+      modeTag.className = "history-mode-tag";
+      modeTag.textContent = entry.record_mode === "passthrough" ? "과정 전체" : "클릭 질문";
+      meta.appendChild(modeTag);
+
+      if (entry.created_at) {
+        const tm = document.createElement("span");
+        tm.textContent = formatHistoryTime(entry.created_at);
+        meta.appendChild(tm);
+      }
+      top.appendChild(meta);
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "del-btn";
+      del.title = "히스토리에서 삭제";
+      del.textContent = "×";
+      del.addEventListener("click", async () => {
+        if (inlineEditId === entry.id) inlineEditId = null;
+        await api("/api/history/delete", "POST", { id: entry.id });
+        await refreshHistory();
+      });
+      top.appendChild(del);
+      card.appendChild(top);
+
+      const clickItems = (entry.items || []).filter((it) => it.kind === "click");
+      const keyItems = (entry.items || []).filter((it) => it.kind === "key");
+      if (clickItems.length > 0 || keyItems.length > 0) {
+        const refsWrap = document.createElement("div");
+        refsWrap.className = "history-refs";
+        clickItems.forEach((it) => {
+          const b = document.createElement("span");
+          b.className = "ref-badge";
+          b.style.background = COLOR_HEX[it.color] || "#2563eb";
+          b.textContent = it.ref || "요소";
+          refsWrap.appendChild(b);
+        });
+        if (keyItems.length > 0) {
+          const kb = document.createElement("span");
+          kb.className = "key-badge";
+          kb.textContent = `키 ${keyItems.length}회`;
+          refsWrap.appendChild(kb);
+        }
+        card.appendChild(refsWrap);
+      }
+
+      const noteBox = document.createElement("div");
+      noteBox.className = entry.note ? "history-note" : "history-note empty";
+      noteBox.textContent = entry.note ? entry.note : "(추가 설명 없음)";
+      card.appendChild(noteBox);
+
+      const actions = document.createElement("div");
+      actions.className = "history-actions";
+
+      const loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = "btn btn-outline btn-xs";
+      loadBtn.textContent = "편집 불러오기";
+      loadBtn.addEventListener("click", async () => {
+        const res = await api("/api/history/load", "POST", { id: entry.id });
+        if (res && res.ok) {
+          el("noteInput").value = (res.entry && res.entry.note) || "";
+          inlineEditId = null;
+          activeTab = "capture";
+          if (res.state) render(res.state);
+          showToast("이전 프롬프트를 편집창으로 불러왔습니다");
+          el("noteInput").focus();
+        }
+      });
+      actions.appendChild(loadBtn);
+
+      const editNoteBtn = document.createElement("button");
+      editNoteBtn.type = "button";
+      editNoteBtn.className = "btn btn-soft btn-xs";
+      editNoteBtn.textContent = inlineEditId === entry.id ? "편집 닫기" : "설명만 바꿔 복사";
+      editNoteBtn.addEventListener("click", () => {
+        inlineEditId = inlineEditId === entry.id ? null : entry.id;
+        renderHistoryList(historyEntries);
+      });
+      actions.appendChild(editNoteBtn);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-primary btn-xs";
+      copyBtn.textContent = "그대로 복사";
+      copyBtn.addEventListener("click", async () => {
+        const res = await api("/api/history/reuse", "POST", { id: entry.id });
+        if (res && res.ok) {
+          await refreshHistory();
+          showToast(res.copied ? "프롬프트 복사 완료" : "프롬프트 저장 완료");
+        }
+      });
+      actions.appendChild(copyBtn);
+
+      card.appendChild(actions);
+
+      if (inlineEditId === entry.id) {
+        const editWrap = document.createElement("div");
+        editWrap.className = "history-inline-edit";
+
+        const ta = document.createElement("textarea");
+        ta.className = "history-inline-textarea";
+        ta.value = entry.note || "";
+        ta.placeholder = "수정할 추가 설명을 입력하세요";
+
+        if (clickItems.length > 0) {
+          const chipsWrap = document.createElement("div");
+          chipsWrap.className = "chips-wrap";
+          clickItems.forEach((it) => {
+            const chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "chip-btn";
+            chip.textContent = `+${it.ref}`;
+            chip.style.borderColor = COLOR_HEX[it.color] || "#94a3b8";
+            chip.style.color = COLOR_HEX[it.color] || "#0f172a";
+            chip.addEventListener("click", () => insertTextAtCursor(ta, it.ref));
+            chipsWrap.appendChild(chip);
+          });
+          editWrap.appendChild(chipsWrap);
+        }
+
+        editWrap.appendChild(ta);
+
+        const inlineBtns = document.createElement("div");
+        inlineBtns.className = "history-inline-btns";
+
+        const cancelEditBtn = document.createElement("button");
+        cancelEditBtn.type = "button";
+        cancelEditBtn.className = "btn btn-outline btn-xs";
+        cancelEditBtn.textContent = "취소";
+        cancelEditBtn.addEventListener("click", () => {
+          inlineEditId = null;
+          renderHistoryList(historyEntries);
+        });
+        inlineBtns.appendChild(cancelEditBtn);
+
+        const saveCopyBtn = document.createElement("button");
+        saveCopyBtn.type = "button";
+        saveCopyBtn.className = "btn btn-primary btn-xs";
+        saveCopyBtn.textContent = "프롬프트 복사";
+        saveCopyBtn.addEventListener("click", async () => {
+          const res = await api("/api/history/reuse", "POST", { id: entry.id, note: ta.value.trim() });
+          if (res && res.ok) {
+            inlineEditId = null;
+            await refreshHistory();
+            showToast(res.copied ? "설명 변경 후 프롬프트 복사 완료" : "설명 변경 후 프롬프트 저장 완료");
+          }
+        });
+        inlineBtns.appendChild(saveCopyBtn);
+
+        editWrap.appendChild(inlineBtns);
+        card.appendChild(editWrap);
+      }
+
+      list.appendChild(card);
+    });
+  }
+
+  async function refreshHistory() {
+    try {
+      const res = await api("/api/history");
+      if (res && res.ok) {
+        historyEntries = res.entries || [];
+        if (appState) loadedHistoryVersion = appState.history_version ?? -1;
+        renderHistoryList(historyEntries);
+      }
+    } catch (_) {}
+  }
+
   function render(st) {
     appState = st;
     const info = statusInfo(st);
@@ -232,12 +445,18 @@
     badge.textContent = String(st.inbox_count || 0);
     badge.classList.toggle("hidden", !(st.inbox_count > 0));
 
+    const histCount = Number(st.history_count || 0);
+    const histBadge = el("historyCountBadge");
+    histBadge.textContent = String(histCount);
+    histBadge.classList.toggle("hidden", histCount <= 0);
+
     const prompt = st.prompt;
     const isChoice = Boolean(prompt && prompt.mode === "choice");
     const isRecordMode = Boolean(!prompt || prompt.mode !== "choice");
 
-    if (prompt && !uiExpanded) {
-      setExpanded(true);
+    if (prompt) {
+      activeTab = "capture";
+      if (!uiExpanded) setExpanded(true);
     }
 
     el("choicePanel").classList.toggle("hidden", !isChoice);
@@ -248,37 +467,60 @@
       el("choiceQuestion").textContent = prompt.question || "";
       el("fallbackWrap").classList.toggle("hidden", !prompt.allow_pick_fallback);
       renderChoiceOptions(prompt);
+      el("noteSection").classList.remove("hidden");
       el("chipsRow").classList.add("hidden");
       el("clearItemsBtn").classList.add("hidden");
       el("submitBtn").classList.add("hidden");
       el("cancelBtn").textContent = "취소";
     } else if (isRecordMode) {
-      el("modeBadge").textContent = prompt ? (prompt.mode === "sequence" ? "시퀀스 녹화" : "요소 지정") : "선제 캡처";
-      const banner = el("recordPromptBanner");
-      if (prompt && prompt.question) {
-        banner.textContent = prompt.question;
-        banner.classList.remove("hidden");
-      } else {
-        banner.classList.add("hidden");
-      }
-
       const isPass = st.record_mode === "passthrough";
-      el("modeBlockBtn").classList.toggle("active", !isPass);
-      el("modePassBtn").classList.toggle("active", isPass);
-      el("captureKeysChk").checked = Boolean(st.capture_keys);
-      el("captureKeysChk").disabled = !isPass;
-      el("captureKeysLabel").classList.toggle("disabled", !isPass);
+      const onHistory = activeTab === "history";
 
-      const liveLbl = el("recordLiveLabel");
-      liveLbl.textContent = st.recording ? "● 녹화중 · ESC 중단" : "일시정지";
-      liveLbl.className = `live-pill ${st.recording ? "on" : "off"}`;
-      el("toggleRecordBtn").textContent = st.recording ? "녹화 일시정지" : "녹화 재개";
+      el("modeBlockBtn").classList.toggle("active", !onHistory && !isPass);
+      el("modePassBtn").classList.toggle("active", !onHistory && isPass);
+      el("historyTabBtn").classList.toggle("active", onHistory);
 
-      renderItems(st.items || []);
+      el("captureWorkspace").classList.toggle("hidden", onHistory);
+      el("historyPanel").classList.toggle("hidden", !onHistory);
+      el("noteSection").classList.toggle("hidden", onHistory);
 
-      el("submitBtn").classList.remove("hidden");
-      el("submitBtn").textContent = prompt ? "전달" : "대기열 저장 + 요약 복사";
-      el("cancelBtn").textContent = prompt ? "취소" : "닫기";
+      if (onHistory) {
+        el("modeBadge").textContent = "히스토리";
+        el("clearItemsBtn").classList.add("hidden");
+        el("submitBtn").classList.add("hidden");
+        el("cancelBtn").textContent = "닫기";
+        if (st.history_version !== loadedHistoryVersion && inlineEditId === null) {
+          refreshHistory();
+        } else if (historyEntries.length === 0 && histCount > 0 && inlineEditId === null) {
+          refreshHistory();
+        }
+      } else {
+        el("modeBadge").textContent = prompt
+          ? (prompt.mode === "sequence" ? "과정 전체" : "클릭 질문")
+          : (isPass ? "과정 전체" : "클릭 질문");
+
+        const banner = el("recordPromptBanner");
+        if (prompt && prompt.question) {
+          banner.textContent = prompt.question;
+          banner.classList.remove("hidden");
+        } else {
+          banner.classList.add("hidden");
+        }
+
+        const liveLbl = el("recordLiveLabel");
+        liveLbl.textContent = st.recording ? "● 녹화중 · ESC 중단" : "일시정지";
+        liveLbl.className = `live-pill ${st.recording ? "on" : "off"}`;
+
+        const recBtn = el("toggleRecordBtn");
+        recBtn.textContent = st.recording ? "일시정지" : "녹화";
+        recBtn.className = `btn btn-record-lg ${st.recording ? "btn-record-pause" : "btn-record-start"}`;
+
+        renderItems(st.items || []);
+
+        el("submitBtn").classList.remove("hidden");
+        el("submitBtn").textContent = prompt ? "전달" : "프롬프트 복사";
+        el("cancelBtn").textContent = prompt ? "취소" : "닫기";
+      }
     }
   }
 
@@ -287,6 +529,7 @@
   el("collapseBtn").addEventListener("click", () => setExpanded(false));
 
   el("pillPickBtn").addEventListener("click", async () => {
+    activeTab = "capture";
     await setExpanded(true);
     await api("/api/record/start", "POST", {});
   });
@@ -301,13 +544,31 @@
   el("cardStopBtn").addEventListener("click", doStop);
 
   el("switchToPickBtn").addEventListener("click", async () => {
+    activeTab = "capture";
     await api("/api/prompt/switch-to-pick", "POST", {});
   });
 
-  el("modeBlockBtn").addEventListener("click", () => api("/api/record/mode", "POST", { mode: "block" }));
-  el("modePassBtn").addEventListener("click", () => api("/api/record/mode", "POST", { mode: "passthrough" }));
-  el("captureKeysChk").addEventListener("change", (ev) => {
-    api("/api/record/mode", "POST", { capture_keys: Boolean(ev.target.checked) });
+  el("modeBlockBtn").addEventListener("click", async () => {
+    activeTab = "capture";
+    const res = await api("/api/record/mode", "POST", { mode: "block" });
+    if (res && res.state) render(res.state);
+  });
+  el("modePassBtn").addEventListener("click", async () => {
+    activeTab = "capture";
+    const res = await api("/api/record/mode", "POST", { mode: "passthrough" });
+    if (res && res.state) render(res.state);
+  });
+  el("historyTabBtn").addEventListener("click", async () => {
+    activeTab = "history";
+    inlineEditId = null;
+    if (appState) render(appState);
+    await refreshHistory();
+  });
+
+  el("clearHistoryBtn").addEventListener("click", async () => {
+    inlineEditId = null;
+    await api("/api/history/clear", "POST", {});
+    await refreshHistory();
   });
 
   el("toggleRecordBtn").addEventListener("click", () => {
@@ -326,7 +587,7 @@
     if (res.ok) {
       el("noteInput").value = "";
       if (res.mode === "inbox") {
-        showToast(res.copied ? "대기열 저장 및 클립보드 복사 완료" : "대기열 저장 완료");
+        showToast(res.copied ? "프롬프트 복사 완료" : "프롬프트 저장 완료");
         setTimeout(() => setExpanded(false), 650);
       } else {
         await setExpanded(false);

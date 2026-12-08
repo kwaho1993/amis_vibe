@@ -68,7 +68,7 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
   | 후보 2개 이상 (`ambiguous_target`) | `interact --mode choice` | 표/버튼 후보가 2개 이상이면 색상별 테두리 + 버튼으로 즉시 질문 (임의 추측 금지) |
   | 상태 변경 승인 필요 | `interact --mode choice` | 클릭·입력·저장·전송 실행 전 대상 테두리 + `[이번만 승인 / 이 화면 허용 / 거절]` |
   | 지칭 불명확 / 1~2회 탐색 실패 | `interact --mode pick` | *"저 옆 칸"*, *"아래 표"* 등 명칭이 모호하거나 `tree`/`find` 1~2회 안에 유일 대상이 안 잡히면 더 헤매지 말고 즉시 `pick` |
-  | 2단계 이상 팝업·화면 전환 흐름 | `interact --mode sequence` | 탭·드롭다운·팝업·조회 등 다단계 흐름이나 복합 조건은 `실행하며 녹화` + `추가 설명`으로 전달받기 |
+  | 2단계 이상 팝업·화면 전환 흐름 | `interact --mode sequence` | 탭·드롭다운·팝업·조회 등 다단계 흐름이나 복합 조건은 `과정 전체 보여주기` + `추가 설명`으로 전달받기 |
   | 유일 특정 읽기 요청 / 허용 범위 내 | 미들웨어 없이 바로 실행 | 화면·표·열이 1개로 명확하면 즉시 `table-query` 또는 `read_screen_tables()` 실행 |
 - **플로팅 미들웨어 UI로 질문·승인·요소/시퀀스 전달받기 (`amis_rpa.py interact`)**:
   사용자의 AMIS 요청이 모호하거나 후보가 여러 개이거나 상태 변경 승인이 필요하면, 채팅으로 길게 타이핑하게 하지 말고 플로팅 툴바 UI를 띄워 마우스 클릭과 짧은 추가 설명으로 답을 받으세요(미실행 시 자동 기동, `desktop_is_default: false` 등 격리 환경이면 채팅 질문으로 폴백).
@@ -77,7 +77,7 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
     python "<skill_dir>/scripts/amis_rpa.py" interact --input-file choice.json
     ```
   - **요소 찍기 & 시퀀스 녹화 (`pick` / `sequence`) + 자동 패턴 판정(`item.pattern`)**:
-    - 툴바에서 **`지정 모드(차단·안전)`** ↔ **`실행하며 녹화(통과)`** 전환을 지원합니다. 통과 모드에서는 키보드 입력 길이·형태만 `[REDACTED len=N shape=...]`로 마스킹해 기록하고, 사용자가 `파라미터명`(예: `{환자번호}`)을 달아 전달할 수 있습니다.
+    - 툴바 상단 탭에서 **`클릭하여 질문`**(차단·키 입력 미포함) ↔ **`과정 전체 보여주기`**(통과·키 입력 자동 포함) ↔ **`히스토리`**(지난 프롬프트 편집 불러오기·설명만 바꿔 `프롬프트 복사`) 전환을 지원합니다. 통과 모드에서는 키보드 입력 길이·형태만 `[REDACTED len=N shape=...]`로 마스킹해 기록하고, 사용자가 `파라미터명`(예: `{환자번호}`)을 달아 전달할 수 있습니다.
     - 다중 요소 캡처 시 AMIS 화면에 `요소1(빨강)`, `요소2(파랑)`, `요소3(초록)`... 테두리가 라이브로 표시되며, 응답 JSON의 `items`와 `note`(예: *"요소1의 값과 요소2의 값이 같은 경우 요소3에 1개 이상의 행이 나타날 때까지 대기"*)를 함께 받아 조건/대기/루프 로직을 정확히 구현합니다.
     - **`item.pattern` 결정론적 패턴 준수**: `pick` / `record-stream` / `interact` / `inbox` / `find`는 컨트롤 타입·Name·부모/자식 2층을 분석해 `pattern`(`id`, `recommended_commands`, `recommended_mode`, `table_selector`, `rules`)을 자동 첨부합니다. **에이전트는 추측하지 말고 `pattern.recommended_commands`(표 셀이면 함께 첨부된 `pattern.table_selector`)를 그대로 사용하세요.**
   - **경량 1회성 CLI (`pick` / `highlight`)**:

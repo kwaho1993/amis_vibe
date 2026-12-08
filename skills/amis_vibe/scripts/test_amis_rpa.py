@@ -521,8 +521,15 @@ class AmisRpaTests(unittest.TestCase):
                 self.assertEqual(ans["selected_id"], "opt1")
                 self.assertEqual(ans["note"], "조회 후 3행 확인")
 
-                # 2. Pre-capture recording -> delete middle element -> renumber + param -> inbox
-                client._http("POST", "/api/record/start", {"mode": "block", "capture_keys": True})
+                # 2. Mode-locked capture_keys & pre-capture recording -> delete middle element -> renumber + param -> inbox
+                mode_blk = client._http("POST", "/api/record/mode", {"mode": "block", "capture_keys": True})["state"]
+                self.assertEqual(mode_blk["record_mode"], "block")
+                self.assertFalse(mode_blk["capture_keys"])
+                mode_pas = client._http("POST", "/api/record/mode", {"mode": "passthrough", "capture_keys": False})["state"]
+                self.assertEqual(mode_pas["record_mode"], "passthrough")
+                self.assertTrue(mode_pas["capture_keys"])
+
+                client._http("POST", "/api/record/start", {"mode": "passthrough"})
                 for _ in range(40):
                     cur = client.state()
                     if cur and cur["items_count"] >= 4:
@@ -550,6 +557,35 @@ class AmisRpaTests(unittest.TestCase):
                 self.assertIsNotNone(popped)
                 self.assertEqual(client.inbox_list(), [])
 
+                # 2b. Prompt history: persisted independently from inbox, reuse with updated note, load, delete, clear
+                hist_res = client._http("GET", "/api/history")
+                self.assertEqual(hist_res["count"], 1)
+                orig_id = hist_res["entries"][0]["id"]
+                self.assertEqual(hist_res["entries"][0]["record_mode"], "passthrough")
+
+                reused = client._http("POST", "/api/history/reuse", {"id": orig_id, "note": "설명만 바꾼 프롬프트"})
+                self.assertTrue(reused["ok"])
+                self.assertIn("설명만 바꾼 프롬프트", reused["summary"])
+                self.assertEqual(len(client.inbox_list()), 1)
+                hist_after = client._http("GET", "/api/history")
+                self.assertEqual(hist_after["count"], 2)
+                self.assertEqual(hist_after["entries"][1]["note"], "요소1과 요소2가 같으면 대기")
+
+                loaded = client._http("POST", "/api/history/load", {"id": orig_id})
+                self.assertTrue(loaded["ok"])
+                self.assertEqual(loaded["state"]["record_mode"], "passthrough")
+                self.assertTrue(loaded["state"]["capture_keys"])
+                self.assertEqual(loaded["state"]["items_count"], 3)
+                client._http("POST", "/api/record/clear", {})
+                client.inbox_clear()
+
+                del_res = client._http("POST", "/api/history/delete", {"id": orig_id})
+                self.assertTrue(del_res["deleted"])
+                self.assertEqual(del_res["count"], 1)
+                clr_res = client._http("POST", "/api/history/clear", {})
+                self.assertEqual(clr_res["cleared"], 1)
+                self.assertEqual(client._http("GET", "/api/history")["count"], 0)
+
                 # 3. Emergency stop propagates to attached AmisSession
                 with amis_rpa.AmisSession(self.ctl, use_bridge=True) as amis:
                     self.assertTrue(amis.status().amis_running)
@@ -558,12 +594,27 @@ class AmisRpaTests(unittest.TestCase):
                     with self.assertRaises(amis_rpa.EmergencyStoppedError):
                         amis.status()
 
-                # 4. Root index serves toolbar HTML with injected token
+                # 4. Root index & static UI assets reflect updated labels, tabs, and colors
                 info = client._info()
                 with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/", timeout=2.0) as r:
                     html = r.read().decode("utf-8")
                     self.assertIn(info["token"], html)
                     self.assertIn(info["title_marker"], html)
+                    self.assertIn("클릭하여 질문", html)
+                    self.assertIn("과정 전체 보여주기", html)
+                    self.assertIn("히스토리", html)
+                    self.assertIn("btn-emergency", html)
+                    self.assertNotIn("captureKeysChk", html)
+                with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/toolbar.js", timeout=2.0) as r:
+                    js = r.read().decode("utf-8")
+                    self.assertIn("프롬프트 복사", js)
+                    self.assertIn('"일시정지"', js)
+                    self.assertIn('"녹화"', js)
+                    self.assertNotIn("captureKeysChk", js)
+                with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/toolbar.css", timeout=2.0) as r:
+                    css = r.read().decode("utf-8")
+                    self.assertIn("--emergency:", css)
+                    self.assertIn(".btn-record-lg", css)
             finally:
                 client.shutdown()
                 if old_env is None:

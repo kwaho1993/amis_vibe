@@ -282,8 +282,14 @@ def _terminate_pid(pid: int) -> None:
         pass
 
 
+def _capture_keys_for_mode(mode: str) -> bool:
+    return mode == "passthrough"
+
+
 class BridgeState:
-    """Thread-safe state machine coordinating prompts, recording, highlights, inbox, and jobs."""
+    """Thread-safe state machine coordinating prompts, recording, highlights, inbox, history, and jobs."""
+
+    MAX_HISTORY = 50
 
     def __init__(
         self,
@@ -299,6 +305,7 @@ class BridgeState:
         self.title_marker = title_marker
         self.bridge_file = self.local_dir / "bridge.json"
         self.inbox_file = self.local_dir / "inbox.json"
+        self.history_file = self.local_dir / "prompt_history.json"
 
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
@@ -307,10 +314,11 @@ class BridgeState:
         self.stop_epoch: int = 0
         self.active_prompt: Optional[Dict[str, Any]] = None
         self.record_mode: str = "block"
-        self.capture_keys: bool = True
+        self.capture_keys: bool = False
         self.recording: bool = False
         self.items: List[Dict[str, Any]] = []
         self.toolbar_hwnd: int = 0
+        self.history_version: int = 0
 
         self._record_proc: Optional[subprocess.Popen[str]] = None
         self._jobs: Dict[int, Dict[str, Any]] = {}
@@ -373,6 +381,50 @@ class BridgeState:
             encoding="utf-8",
         )
 
+    def _load_history(self) -> List[Dict[str, Any]]:
+        if not self.history_file.is_file():
+            return []
+        try:
+            data = json.loads(self.history_file.read_text(encoding="utf-8"))
+            return list(data.get("entries", []))
+        except Exception:
+            return []
+
+    def _save_history(self, entries: List[Dict[str, Any]]) -> None:
+        self.local_dir.mkdir(parents=True, exist_ok=True)
+        self.history_file.write_text(
+            json.dumps({"version": 1, "entries": entries[: self.MAX_HISTORY]}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.history_version += 1
+
+    @staticmethod
+    def _build_prompt_summary(entry_id: str, items: Sequence[Mapping[str, Any]], note: str) -> str:
+        refs = [str(it.get("ref")) for it in items if it.get("kind") == "click" and it.get("ref")]
+        summary_parts: List[str] = []
+        if refs:
+            summary_parts.append(",".join(refs))
+        if note:
+            summary_parts.append(f'"{note}"')
+        return f"[AMIS 캡처 {entry_id}] " + " · ".join(summary_parts)
+
+    def _record_history_entry(self, entry: Mapping[str, Any]) -> None:
+        items_copy = json.loads(json.dumps(list(entry.get("items", []))))
+        rec = {
+            "id": str(entry.get("id") or secrets.token_hex(4)),
+            "created_at": str(entry.get("created_at") or now_iso()),
+            "record_mode": "passthrough" if entry.get("record_mode") == "passthrough" else "block",
+            "items": items_copy,
+            "note": str(entry.get("note") or ""),
+            "summary": str(entry.get("summary") or ""),
+        }
+        if not rec["summary"]:
+            rec["summary"] = self._build_prompt_summary(rec["id"], rec["items"], rec["note"])
+        with self.lock:
+            hist = self._load_history()
+            hist.insert(0, rec)
+            self._save_history(hist[: self.MAX_HISTORY])
+
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
             prompt_view = None
@@ -386,6 +438,7 @@ class BridgeState:
                     "allow_pick_fallback": p["allow_pick_fallback"],
                 }
             inbox_entries = self._load_inbox()
+            hist_entries = self._load_history()
             return {
                 "ok": True,
                 "status": self.status,
@@ -398,6 +451,8 @@ class BridgeState:
                 "items": list(self.items),
                 "items_count": len(self.items),
                 "inbox_count": len(inbox_entries),
+                "history_count": len(hist_entries),
+                "history_version": self.history_version,
                 "toolbar_hwnd": self.toolbar_hwnd,
                 "pid": os.getpid(),
             }
@@ -537,8 +592,7 @@ class BridgeState:
         with self.lock:
             if mode in ("block", "passthrough"):
                 self.record_mode = mode
-            if capture_keys is not None:
-                self.capture_keys = bool(capture_keys)
+            self.capture_keys = _capture_keys_for_mode(self.record_mode)
             if self._record_proc is not None and self._record_proc.poll() is None:
                 self.recording = True
                 self.status = "recording"
@@ -635,9 +689,8 @@ class BridgeState:
             if mode in ("block", "passthrough"):
                 self.record_mode = mode
                 self._send_record_cmd({"cmd": "set_mode", "mode": mode})
-            if capture_keys is not None:
-                self.capture_keys = bool(capture_keys)
-                self._send_record_cmd({"cmd": "set_capture_keys", "enabled": self.capture_keys})
+            self.capture_keys = _capture_keys_for_mode(self.record_mode)
+            self._send_record_cmd({"cmd": "set_capture_keys", "enabled": self.capture_keys})
         self.broadcast()
         return self.snapshot()
 
@@ -672,7 +725,7 @@ class BridgeState:
         options = list(req.get("options") or [])
         allow_pick_fallback = bool(req.get("allow_pick_fallback", True))
         default_record_mode = "passthrough" if req.get("default_record_mode") == "passthrough" else "block"
-        capture_keys = bool(req.get("capture_keys", True))
+        capture_keys = _capture_keys_for_mode(default_record_mode)
         timeout_sec = float(req.get("timeout_sec", 300.0))
 
         ev = threading.Event()
@@ -748,7 +801,7 @@ class BridgeState:
                 return self.snapshot()
             self.active_prompt["mode"] = "sequence"
         self._sync_highlights_async([])
-        self.start_recording(mode="block", capture_keys=self.capture_keys)
+        self.start_recording(mode="block")
         return self.snapshot()
 
     def submit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -757,7 +810,8 @@ class BridgeState:
 
         with self.lock:
             prompt = self.active_prompt
-            items_copy = list(self.items)
+            items_copy = json.loads(json.dumps(list(self.items)))
+            rec_mode = self.record_mode
 
         if prompt is not None:
             if prompt["mode"] == "choice" and "selected" in payload:
@@ -782,6 +836,16 @@ class BridgeState:
                     "items": items_copy,
                     "note": note,
                 }
+                if items_copy or note:
+                    entry_id = secrets.token_hex(4)
+                    self._record_history_entry({
+                        "id": entry_id,
+                        "created_at": now_iso(),
+                        "record_mode": rec_mode,
+                        "items": items_copy,
+                        "note": note,
+                        "summary": self._build_prompt_summary(entry_id, items_copy, note),
+                    })
             with self.lock:
                 prompt["response"] = resp
                 prompt["event"].set()
@@ -792,26 +856,21 @@ class BridgeState:
             return {"ok": False, "error": "전달할 요소나 설명이 없습니다."}
 
         entry_id = secrets.token_hex(4)
-        refs = [it.get("ref") for it in items_copy if it.get("kind") == "click"]
-        summary_parts = []
-        if refs:
-            summary_parts.append(",".join(refs))
-        if note:
-            summary_parts.append(f'"{note}"')
-        summary = f"[AMIS 캡처 {entry_id}] " + " · ".join(summary_parts)
+        summary = self._build_prompt_summary(entry_id, items_copy, note)
+        entry = {
+            "id": entry_id,
+            "created_at": now_iso(),
+            "record_mode": rec_mode,
+            "items": items_copy,
+            "note": note,
+            "summary": summary,
+        }
 
         with self.lock:
             entries = self._load_inbox()
-            entries.append(
-                {
-                    "id": entry_id,
-                    "created_at": now_iso(),
-                    "items": items_copy,
-                    "note": note,
-                    "summary": summary,
-                }
-            )
+            entries.append(entry)
             self._save_inbox(entries)
+            self._record_history_entry(entry)
             self.items.clear()
 
         self._sync_highlights_async([])
@@ -914,6 +973,73 @@ class BridgeState:
         self.broadcast()
         return n
 
+    def history_list(self) -> List[Dict[str, Any]]:
+        with self.lock:
+            return self._load_history()
+
+    def history_load(self, entry_id: str) -> Dict[str, Any]:
+        self._stop_record_proc()
+        with self.lock:
+            hist = self._load_history()
+            target = next((h for h in hist if h.get("id") == entry_id), None)
+            if target is None:
+                return {"ok": False, "error": "히스토리 항목을 찾을 수 없습니다."}
+            self.items = json.loads(json.dumps(list(target.get("items", []))))
+            self._renumber_click_items()
+            self.record_mode = "passthrough" if target.get("record_mode") == "passthrough" else "block"
+            self.capture_keys = _capture_keys_for_mode(self.record_mode)
+        self._sync_item_highlights()
+        self.broadcast()
+        return {"ok": True, "entry": target, "state": self.snapshot()}
+
+    def history_reuse(self, entry_id: str, note: Optional[str] = None) -> Dict[str, Any]:
+        with self.lock:
+            hist = self._load_history()
+            target = next((h for h in hist if h.get("id") == entry_id), None)
+            if target is None:
+                return {"ok": False, "error": "히스토리 항목을 찾을 수 없습니다."}
+            new_note = str(target.get("note") or "") if note is None else str(note).strip()
+            items_copy = json.loads(json.dumps(list(target.get("items", []))))
+            if not items_copy and not new_note:
+                return {"ok": False, "error": "복사할 요소나 설명이 없습니다."}
+            new_id = secrets.token_hex(4)
+            rec_mode = "passthrough" if target.get("record_mode") == "passthrough" else "block"
+            summary = self._build_prompt_summary(new_id, items_copy, new_note)
+            new_entry = {
+                "id": new_id,
+                "created_at": now_iso(),
+                "record_mode": rec_mode,
+                "items": items_copy,
+                "note": new_note,
+                "summary": summary,
+            }
+            entries = self._load_inbox()
+            entries.append(new_entry)
+            self._save_inbox(entries)
+            self._record_history_entry(new_entry)
+
+        copied = copy_text_to_clipboard(summary)
+        self.broadcast()
+        return {"ok": True, "mode": "inbox", "id": new_id, "summary": summary, "copied": copied}
+
+    def history_delete(self, entry_id: str) -> Dict[str, Any]:
+        with self.lock:
+            hist = self._load_history()
+            filtered = [h for h in hist if h.get("id") != entry_id]
+            deleted = len(filtered) != len(hist)
+            if deleted:
+                self._save_history(filtered)
+        self.broadcast()
+        return {"ok": True, "deleted": deleted, "count": len(filtered)}
+
+    def history_clear(self) -> int:
+        with self.lock:
+            hist = self._load_history()
+            n = len(hist)
+            self._save_history([])
+        self.broadcast()
+        return n
+
 
 class BridgeHttpServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -1000,6 +1126,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             entries = self.state.inbox_list()
             self._send_json({"ok": True, "count": len(entries), "entries": entries})
             return
+        if path == "/api/history":
+            entries = self.state.history_list()
+            self._send_json({"ok": True, "count": len(entries), "entries": entries})
+            return
         if path == "/api/events":
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1084,6 +1214,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "entry": entry})
         elif path == "/api/inbox/clear":
             self._send_json({"ok": True, "cleared": st.inbox_clear()})
+        elif path == "/api/history/load":
+            self._send_json(st.history_load(str(body.get("id") or "")))
+        elif path == "/api/history/reuse":
+            note_arg = body["note"] if "note" in body else None
+            self._send_json(st.history_reuse(str(body.get("id") or ""), note_arg))
+        elif path == "/api/history/delete":
+            self._send_json(st.history_delete(str(body.get("id") or "")))
+        elif path == "/api/history/clear":
+            self._send_json({"ok": True, "cleared": st.history_clear()})
         elif path == "/api/ui/resize":
             if st._ui_host:
                 st._ui_host.resize(bool(body.get("expanded", False)))
