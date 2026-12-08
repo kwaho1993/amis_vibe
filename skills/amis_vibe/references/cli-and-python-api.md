@@ -88,7 +88,7 @@
 
 ## 4. 통합 `amis_rpa.py` CLI & 도메인 레시피 실행 (`amis_cli.py`)
 - `python amis_rpa.py --help` / `<command> --help`로 전체 명령과 인자를 조회합니다(`argparse` 기반 단일 진입점).
-- **작업 시작 1회: `python amis_rpa.py context`**: `ready`, `blockers`, `status`(요약), `active_screen_code`, `active_name`, `active_source`(`focus`\|`mdi`\|`zorder`\|`none`, 구버전 exe는 `unsupported`, 차단 시 `unchecked`), `focused`, `windows: [{screen_code, name, active, visible, offscreen, enabled}]`, `popups`, `pending_message_box`, `recipes: [{name, screen_codes, read_only, description, for_active_screen}]`(열린 화면과 맞는 것만, 활성 화면용이 먼저), `locators: {SCREEN: [NAME...]}`, `inbox_count`, `next_steps`(우선순위 순 힌트), `warnings`. 환경 문제는 예외 대신 `ready: false` + `blockers`로 반환합니다.
+- **작업 시작 1회: `python amis_rpa.py context [--no-elevate]`**: `ready`, `blockers`, `via`(`local`\|`bridge`), `elevation`(`null`\|`started`\|오류 코드, 관리자 bridge 자동 실행 결과), `status`(요약), `active_screen_code`, `active_name`, `active_source`(`focus`\|`mdi`\|`zorder`\|`none`, 구버전 exe는 `unsupported`, 차단 시 `unchecked`), `focused`, `windows: [{screen_code, name, active, visible, offscreen, enabled}]`, `popups`, `pending_message_box`, `recipes: [{name, screen_codes, read_only, description, for_active_screen}]`(열린 화면과 맞는 것만, 활성 화면용이 먼저), `locators: {SCREEN: [NAME...]}`, `inbox_count`, `next_steps`(우선순위 순 힌트), `warnings`. 환경 문제는 예외 대신 `ready: false` + `blockers`로 반환합니다.
 - 환경/표면 점검: `python amis_rpa.py preflight` (`ready`, `blockers`, `status`, `bridge_running`, `cache`), `python amis_rpa.py surfaces [--kind window|popup|message_box]` (창·메시지박스·팝업 통합 조회)
 - 읽기/탐색(`@sXXXX:eN` 지원):
   - `tree [--screen-code CODE | @ref] [-i|--interactive] [--compact|--full]` (기본 `--compact`, 자동 스냅샷 저장 및 `@sXXXX:eN` 발급; `@eN` 단축형은 `invalid_ref` 차단)
@@ -97,6 +97,9 @@
   - `python amis_rpa.py click <@ref | selector> [--mode auto|...] --approve`
   - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] --approve` (`--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존)
 - 미들웨어 협업: `bridge start|status|stop`, `interact`, `inbox list|pop|clear`, `stop`
+  - `bridge start [--elevated|--no-elevate]`: 기본은 자동입니다. AMIS가 관리자 권한이고 호출자가 일반 권한이면 `ShellExecute runas`로 bridge를 관리자로 띄웁니다(UAC 1회, 최대 90초 대기, 거부 시 `elevation_cancelled`). 일반 권한 bridge가 떠 있으면 내리고 다시 띄웁니다. `bridge status`는 `elevated`와 `via`를 함께 보여 줍니다.
+  - **관리자 bridge 중계(`POST /api/ctl`)**: 토큰 인증, body `{command, params, timeout_sec, stop_epoch}`. bridge가 상주 `amis_ctl serve` 1개로 실행해 원본 응답을 돌려줍니다. 허용 명령은 `status`, `windows`, `tree`, `find`, `read`, `click`, `input`, `dropdown`, `open-window`, `pick`, `popups`, `popup-check`, `popup-row`, `table-read`, `table-observe`, `table-click-row`, `highlight`, `highlight-clear`뿐이고, 실행 파일 경로는 bridge 시작 인자로만 정해집니다. 긴급중지 이전 `stop_epoch`의 요청은 `emergency_stop`으로 거부됩니다.
+  - **전송 경로 선택**: `AmisSession(transport="auto"|"local"|"bridge")`, `run_once(..., transport=...)`, 환경변수 `AMIS_RPA_TRANSPORT`. `auto`는 관리자 bridge가 떠 있고 호출자가 일반 권한일 때만 bridge를 거칩니다. `session.via`로 확인할 수 있습니다. 승인 게이트(`--approve`)와 PHI 마스킹 기본값은 경로와 상관없이 같습니다.
 - 레시피·Locator 캐시 & 실행:
   - `python amis_rpa.py locators list [SCREEN]` / `show <SCREEN> <NAME>` / `promote @sXXXX:eN [--verify] [--save SCREEN NAME] [--note TEXT]`
   - `python amis_rpa.py recipes list [--screen-code CODE] [--read-only]`

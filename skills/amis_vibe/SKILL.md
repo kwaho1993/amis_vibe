@@ -36,6 +36,7 @@ AMIS 요청을 받으면 트리를 탐색하기 전에 **반드시 `context`를 
 ```bash
 python "<skill_dir>/scripts/amis_rpa.py" context
 ```
+- **관리자 권한 AMIS**: 세션의 첫 `context` 전에 사용자에게 *"AMIS가 관리자 권한이면 UAC 창이 한 번 뜰 수 있으니 '예'를 눌러 주세요"*라고 한 줄 안내하세요. AMIS가 관리자 권한이고 에이전트는 일반 권한이면, `context`가 관리자 bridge(미들웨어 백엔드)와 툴바를 자동으로 띄우고(UAC 1회, 툴바의 긴급중지 사용 가능) 이후 모든 AMIS 명령이 그 bridge를 거쳐 실행됩니다. 결과의 `via`가 `bridge`면 정상이며, bridge는 상주하므로 다음부터는 UAC가 뜨지 않습니다.
 - **한 번에 반환되는 것**: `ready`/`blockers`, 열린 작업 창 `windows`(각 `active`), `active_screen_code`/`active_source`, `focused`(포커스 컨트롤의 타입·이름, 값 없음), `popups`/`pending_message_box`, 열린 화면에 맞는 `recipes`·`locators`, `inbox_count`, 우선순위 순 `next_steps`.
 - **`next_steps`를 위에서부터 따르세요**: blocker 해결 → `inbox pop` → 활성 화면 레시피 `recipes describe` → `tree --screen-code <활성 화면>`.
 - **"이 화면", "지금 화면", "여기" 요청은 `active_screen_code`가 대상입니다.** AMIS UI 스레드에서 직접 읽으므로 터미널이 포그라운드여도 정확합니다. `active_source`가 `none`/`unsupported`이고 창이 2개 이상이면 추측하지 말고 `interact --mode pick`으로 대상을 받으세요.
@@ -43,7 +44,7 @@ python "<skill_dir>/scripts/amis_rpa.py" context
 - `inbox_count > 0`이거나 사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON·`pattern`·`note`를 먼저 읽어 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)와 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 - **blocker별 대응**:
   - `isolated_desktop`: 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 `WinSta0\Default`의 AMIS3 창이 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`). *"AMIS 창을 띄워 달라"*고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 안내하세요.
-  - `access_denied`: AMIS는 관리자 권한인데 현재 터미널/에이전트는 일반 권한입니다(`pending_message_box`는 `null`, 미확인). 관리자 권한 터미널에서 다시 실행하도록 요청하세요(권한 우회 시도 금지).
+  - `access_denied`: AMIS는 관리자 권한인데 관리자 bridge가 없습니다(`elevation: "elevation_cancelled"`면 사용자가 UAC를 거부, `pending_message_box`는 `null`, 미확인). 사용자에게 UAC 승인을 다시 요청하고 `bridge start --elevated` → `context`를 다시 실행하세요. 거부하면 관리자 권한 터미널에서 실행하도록 요청합니다(UAC·권한 우회 시도 금지).
   - `pending_message_box`: 열린 `AMessageBox`가 있습니다. 임의로 `확인`을 누르지 말고 사용자에게 처리를 확인하세요.
   - `amis_not_running`: AMIS3 실행·로그인을 요청한 뒤 `context`를 다시 실행하세요.
 - 세부 진단이 필요할 때만 `preflight`, `status`, `windows`, `surfaces`(`--kind window|popup|message_box`), `recipes list`, `locators list`를 개별 실행합니다.
@@ -77,7 +78,7 @@ python "<skill_dir>/scripts/amis_rpa.py" context
     - **`item.pattern` 결정론적 패턴 준수**: `pick` / `record-stream` / `interact` / `inbox` / `find`는 컨트롤 타입·Name·부모/자식 2층을 분석해 `pattern`(`id`, `recommended_commands`, `recommended_mode`, `table_selector`, `rules`)을 자동 첨부합니다. **에이전트는 추측하지 말고 `pattern.recommended_commands`(표 셀이면 함께 첨부된 `pattern.table_selector`)를 그대로 사용하세요.**
   - **경량 1회성 CLI (`pick` / `highlight`)**:
     - 툴바 없이 단일 토스트만 필요하면 `"<skill_dir>/scripts/bin/amis_ctl.exe" pick --multi`, 단순 테두리 표시/해제는 `highlight` / `highlight-clear`를 직접 쓸 수 있습니다.
-  - **상주 툴바 제어**: `python "<skill_dir>/scripts/amis_rpa.py" bridge start|status|stop`, `stop`(긴급중지) 지원. `AmisSession` 실행 중 툴바 `긴급중지`를 누르면 `EmergencyStoppedError`로 즉시 중단됩니다.
+  - **상주 툴바 제어**: `python "<skill_dir>/scripts/amis_rpa.py" bridge start|status|stop`, `stop`(긴급중지) 지원. AMIS가 관리자 권한이면 `bridge start`/`interact`도 bridge를 관리자로 띄웁니다(`--elevated` 강제, `--no-elevate` 끔). `AmisSession` 실행 중 툴바 `긴급중지`를 누르면 `EmergencyStoppedError`로 즉시 중단됩니다.
 - **안정적 경로 설계 원칙**:
   - AMIS는 `AutomationId`/`RuntimeId`가 재시작마다 바뀌고, 작업 창 열림 순서에 따라 루트 직계 인덱스도 바뀝니다. 항상 `[화면코드]`(`screen_code`)를 기준으로 잡고, 중간에 `Pane / aPanelControl{N}` 또는 `Custom / 데이터 패널` 이름 앵커를 끼워 탐색 사슬(`steps`)을 만드세요.
   - **표 조회/필터링은 항상 1회 `table-query` (또는 `table-read` → `Table`/DataFrame)**: 사용자가 표의 특정 조건/열 값을 물으면(예: *"D열이 Y인 검사코드 알려줘"*), `table-query` 한 번으로 전체 표를 MSAA 고속 읽기(`table-read`)한 뒤 메모리에서 즉시 필터링하세요. 비-PHI 열(`D`, `검사코드` 등)은 자동 해제되고, PHI 열(`환자명`, `등록번호`, `주민번호` 등)과 주민번호 패턴은 네이티브/Python 가드가 자동 차단합니다.

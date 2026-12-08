@@ -96,10 +96,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                 }, "warnings": ["isolated desktop"]})
             else:
                 msg_box = os.environ.get("AMIS_STUB_MSGBOX") == "1"
+                uipi_block = os.environ.get("AMIS_STUB_UIPI") == "1"
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
-                    "version": "1.0.0", "self_elevated": True, "desktop": "Default",
+                    "version": "1.0.0", "self_elevated": not uipi_block, "desktop": "Default",
                     "desktop_is_default": True, "amis_process_running": True,
-                    "amis_running": True, "amis_elevated": True, "uipi_ok": True,
+                    "amis_running": True, "amis_elevated": True, "uipi_ok": not uipi_block,
                     "pending_message_box": msg_box, "amis_hwnd": "0x1234", "amis_title": "AMIS3"
                 }, "warnings": []})
         elif cmd == "table-read":
@@ -334,9 +335,9 @@ else:
         elif cmd == "status":
             reply({"ok": True, "command": cmd, "redacted": redact, "data": {
                 "single_shot": True, "redact": redact, "version": "1.0.0",
-                "self_elevated": True, "desktop": "Default", "desktop_is_default": True,
+                "self_elevated": os.environ.get("AMIS_STUB_UIPI") != "1", "desktop": "Default", "desktop_is_default": True,
                 "amis_process_running": True, "amis_running": True, "amis_elevated": True,
-                "uipi_ok": True, "pending_message_box": False, "amis_hwnd": "0x1234", "amis_title": "AMIS3",
+                "uipi_ok": os.environ.get("AMIS_STUB_UIPI") != "1", "pending_message_box": False, "amis_hwnd": "0x1234", "amis_title": "AMIS3",
             }, "warnings": []})
         else:
             reply({"ok": True, "command": cmd, "redacted": redact, "data": {"single_shot": True, "redact": redact}, "warnings": []})
@@ -1172,6 +1173,121 @@ class AmisRpaTests(unittest.TestCase):
         legacy_info = amis_rpa._window_info({"name": "x", "screen_code": "X", "path": [0]})
         self.assertIsNone(legacy_info.active)
         self.assertEqual(legacy_info.hwnd, "")
+
+    def test_bridge_ctl_relay_transport_and_elevation(self) -> None:
+        import urllib.error, urllib.request
+
+        # 1. Transport choice: only an elevated bridge seen from a non-elevated caller is used in auto mode.
+        choose = amis_rpa._choose_transport
+        self.assertEqual(choose("auto", False, {"elevated": True}), "bridge")
+        self.assertEqual(choose("auto", True, {"elevated": True}), "local")
+        self.assertEqual(choose("auto", False, {"elevated": False}), "local")
+        self.assertEqual(choose("auto", False, None), "local")
+        self.assertEqual(choose("local", False, {"elevated": True}), "local")
+        self.assertEqual(choose("bridge", True, None), "bridge")
+        with self.assertRaises(amis_rpa.ProtocolError):
+            amis_rpa._transport_mode("pipe")
+
+        client = amis_rpa.BridgeClient()  # root = AMIS_RPA_LOCAL_DIR from setUp
+        try:
+            st = client.ensure_started(open_ui=False, ctl=self.stub_path, elevated=False)
+            self.assertIn("elevated", st)
+
+            # 2. /api/ctl relays allowed commands, rejects others and token-less calls.
+            res = client.ctl("status", {"redact": True}, timeout=10.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["data"]["amis_running"])
+            bad = client.ctl("serve", {}, timeout=5.0)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["error"]["code"], "usage")
+            info = json.loads(client.bridge_file.read_text(encoding="utf-8"))
+            self.assertIn("elevated", info)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{info['port']}/api/ctl",
+                data=json.dumps({"command": "status"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5.0)
+            self.assertEqual(cm.exception.code, 401)
+
+            # 3. AmisSession over the bridge: no local serve process, same results.
+            amis = amis_rpa.AmisSession(self.stub_path, transport="bridge", bridge=client)
+            with amis:
+                self.assertEqual(amis.via, "bridge")
+                self.assertTrue(amis.status().amis_running)
+                with self.assertRaises(amis_rpa.AccessDeniedError):  # ctl errors keep their type through the relay
+                    amis.windows()
+                self.assertIsNone(amis._proc)
+                one = amis_rpa.run_once("status", ctl=self.stub_path, transport="bridge")
+                self.assertTrue(one["ok"])
+
+                # 4. Emergency stop invalidates sessions opened before it.
+                client.emergency_stop()
+                with self.assertRaises(amis_rpa.EmergencyStoppedError):
+                    amis.status()
+            with amis_rpa.AmisSession(self.stub_path, transport="bridge", bridge=client) as fresh:
+                self.assertTrue(fresh.status().amis_running)
+        finally:
+            client.shutdown()
+
+        # 5. Elevated launch: UAC refused -> elevation_cancelled; args carry local dir and ctl path.
+        calls = []
+        orig_runas, orig_elev = amis_rpa._shell_execute_runas, amis_rpa._process_elevated
+        amis_rpa._shell_execute_runas = lambda exe, params, cwd: calls.append(params) or 5
+        amis_rpa._process_elevated = lambda: False
+        try:
+            other = amis_rpa.BridgeClient(Path(self.tmp.name) / "local_elev")
+            with self.assertRaises(amis_rpa.AccessDeniedError) as cm2:
+                other.ensure_started(open_ui=False, ctl=self.stub_path, elevated=True)
+            self.assertEqual(cm2.exception.code, "elevation_cancelled")
+            self.assertIn("--local-dir", calls[0])
+            self.assertIn("--ctl", calls[0])
+            self.assertIn("--no-ui", calls[0])
+        finally:
+            amis_rpa._shell_execute_runas, amis_rpa._process_elevated = orig_runas, orig_elev
+
+    def test_context_auto_elevates_bridge(self) -> None:
+        local_dir = Path(self.tmp.name) / "local_ctx_elev"
+        orig_runas, orig_elev = amis_rpa._shell_execute_runas, amis_rpa._process_elevated
+        orig_start = amis_rpa.BridgeClient.ensure_started
+        os.environ["AMIS_STUB_UIPI"] = "1"
+        amis_rpa._process_elevated = lambda: False
+        try:
+            # UAC refused: stays blocked, next step tells the agent how to ask the user.
+            amis_rpa._shell_execute_runas = lambda exe, params, cwd: 5
+            data = amis_rpa.context(ctl=self.stub_path, local_dir=local_dir)
+            self.assertFalse(data["ready"])
+            self.assertEqual(data["blockers"], ["access_denied"])
+            self.assertEqual(data["elevation"], "elevation_cancelled")
+            self.assertEqual(data["via"], "local")
+            self.assertIn("bridge start --elevated", data["next_steps"][0])
+
+            # elevate=False never tries.
+            data_off = amis_rpa.context(ctl=self.stub_path, local_dir=local_dir, elevate=False)
+            self.assertIsNone(data_off["elevation"])
+
+            # UAC accepted: stand-in bridge (launched without the UIPI block) relays the reads.
+            def _fake_start(self_bc, **kw):
+                saved = os.environ.pop("AMIS_STUB_UIPI", None)
+                try:
+                    return orig_start(self_bc, open_ui=False, ctl=kw.get("ctl"), elevated=False)
+                finally:
+                    if saved is not None:
+                        os.environ["AMIS_STUB_UIPI"] = saved
+
+            amis_rpa.BridgeClient.ensure_started = _fake_start
+            ok = amis_rpa.context(ctl=self.stub_path, local_dir=local_dir)
+            self.assertEqual(ok["elevation"], "started")
+            self.assertEqual(ok["via"], "bridge")
+            self.assertTrue(ok["ready"])
+            self.assertEqual(ok["blockers"], [])
+        finally:
+            amis_rpa.BridgeClient.ensure_started = orig_start
+            amis_rpa._shell_execute_runas, amis_rpa._process_elevated = orig_runas, orig_elev
+            os.environ.pop("AMIS_STUB_UIPI", None)
+            amis_rpa.BridgeClient(local_dir).shutdown()
 
     def test_app_pack_store_export_import_and_prefs(self) -> None:
         import io

@@ -1326,6 +1326,41 @@ def _format_table_query_result(tbl: Table, source_total: int, extra_warnings: Se
 
 # ---- Session & One-Shot Execution ----
 
+_TRANSPORTS = ("auto", "local", "bridge")
+
+
+def _process_elevated() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _transport_mode(explicit: Optional[str] = None) -> str:
+    mode = (explicit or os.environ.get("AMIS_RPA_TRANSPORT") or "auto").strip().lower()
+    if mode not in _TRANSPORTS:
+        raise ProtocolError(f"Unknown transport '{mode}' (auto|local|bridge)", code="usage", command="transport")
+    return mode
+
+
+def _choose_transport(mode: str, self_elevated: bool, bridge_state: Optional[Mapping[str, Any]]) -> str:
+    """auto: go through the bridge only when it is elevated and we are not (UIPI blocks us)."""
+    if mode in ("local", "bridge"):
+        return mode
+    if not self_elevated and bridge_state is not None and bool(bridge_state.get("elevated")):
+        return "bridge"
+    return "local"
+
+
+def _needs_elevated_bridge(st: "StatusInfo") -> bool:
+    """AMIS runs elevated and this (non-elevated) side is blocked by UIPI."""
+    return bool(st.desktop_is_default and st.amis_running and st.amis_elevated and not st.uipi_ok and not st.self_elevated)
+
+
 class AmisSession:
     """Persistent `amis_ctl.exe serve` session over UTF-8 JSON-Lines pipes."""
 
@@ -1336,8 +1371,14 @@ class AmisSession:
         raw_values: bool = False,
         timeout: float = 30.0,
         use_bridge: bool = True,
+        transport: Optional[str] = None,
+        bridge: Optional["BridgeClient"] = None,
     ) -> None:
         self._ctl = find_ctl(ctl)
+        self._transport = _transport_mode(transport)
+        self._bridge_client = bridge
+        self._via: Optional[str] = None
+        self._bridge_epoch: Optional[int] = None
         self.raw_values = raw_values
         self.default_timeout = timeout
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -1346,6 +1387,27 @@ class AmisSession:
         self._bridge: Optional["BridgeClient"] = BridgeClient() if use_bridge else None
         self._stop_epoch: Optional[int] = None
         self._registered_pid: Optional[int] = None
+
+    @property
+    def via(self) -> str:
+        """'bridge' when commands are relayed through the elevated amis_bridge, else 'local'."""
+        return self._select_transport()
+
+    def _select_transport(self) -> str:
+        if self._via is not None:
+            return self._via
+        state: Optional[Dict[str, Any]] = None
+        client = self._bridge_client or BridgeClient()
+        if self._transport != "local":
+            state = client.state()
+        via = _choose_transport(self._transport, _process_elevated(), state)
+        if via == "bridge":
+            if state is None:
+                raise ProtocolError("AMIS bridge is not running (transport=bridge)", code="internal", command="transport")
+            self._bridge_client = client
+            self._bridge_epoch = int(state.get("stop_epoch", 0))
+        self._via = via
+        return via
 
     def _attach_proc_to_bridge(self, proc: subprocess.Popen[str]) -> None:
         if not self._bridge or proc.pid <= 0:
@@ -1356,6 +1418,8 @@ class AmisSession:
             self._registered_pid = proc.pid
 
     def start(self) -> "AmisSession":
+        if self._select_transport() == "bridge":
+            return self
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self
@@ -1429,7 +1493,16 @@ class AmisSession:
         payload = dict(params or {})
         use_raw = self.raw_values if raw is None else raw
         payload.setdefault("redact", not use_raw)
+        effective_timeout = self.default_timeout if timeout is None else timeout
+        res = self._send(command, payload, effective_timeout)
+        if not res.get("ok"):
+            _raise_for_error(command, res.get("error", {}))
+        return res
 
+    def _send(self, command: str, payload: Dict[str, Any], effective_timeout: float) -> Dict[str, Any]:
+        if self._select_transport() == "bridge":
+            assert self._bridge_client is not None
+            return self._bridge_client.ctl(command, payload, timeout=effective_timeout, stop_epoch=self._bridge_epoch)
         with self._lock:
             self._check_emergency_stop(command)
             if self._proc is None or self._proc.poll() is not None:
@@ -1451,7 +1524,6 @@ class AmisSession:
             proc.stdin.write(line)
             proc.stdin.flush()
 
-            effective_timeout = self.default_timeout if timeout is None else timeout
             result_box: Dict[str, Any] = {}
             err_box: List[BaseException] = []
 
@@ -1480,11 +1552,7 @@ class AmisSession:
                 if isinstance(exc, AmisRpaError):
                     raise exc
                 raise ProtocolError(f"Invalid response from amis_ctl: {exc}", code="internal", command=command)
-            res = result_box["data"]
-
-        if not res.get("ok"):
-            _raise_for_error(command, res.get("error", {}))
-        return res
+            return result_box["data"]
 
     # ---- High-level Methods ----
 
@@ -2050,10 +2118,22 @@ def run_once(
     ctl: Union[str, Sequence[str], os.PathLike, None] = None,
     raw_values: bool = False,
     timeout: float = 30.0,
+    transport: Optional[str] = None,
 ) -> Dict[str, Any]:
-    cmd = find_ctl(ctl)
     payload = dict(params or {})
     payload.setdefault("redact", not raw_values)
+    mode = _transport_mode(transport)
+    if mode != "local":
+        client = BridgeClient()
+        bstate = client.state()
+        if _choose_transport(mode, _process_elevated(), bstate) == "bridge":
+            if bstate is None:
+                raise ProtocolError("AMIS bridge is not running (transport=bridge)", code="internal", command=command)
+            res = client.ctl(command, payload, timeout=timeout)
+            if not res.get("ok"):
+                _raise_for_error(command, res.get("error", {}))
+            return res
+    cmd = find_ctl(ctl)
     args = cmd + [command, "--compact", "--json", json.dumps(payload, ensure_ascii=False)]
     proc = subprocess.run(
         args,
@@ -2801,6 +2881,17 @@ def _encode_interact_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _shell_execute_runas(exe: str, params: str, cwd: str) -> int:
+    """ShellExecuteW 'runas' with a hidden window. Blocks through the UAC prompt; >32 means launched."""
+    if os.name != "nt":
+        return 0
+    import ctypes
+
+    shell_execute = ctypes.windll.shell32.ShellExecuteW
+    shell_execute.restype = ctypes.c_void_p
+    return int(shell_execute(None, "runas", exe, params, cwd, 0) or 0)
+
+
 class BridgeClient:
     """HTTP client communicating with local amis_bridge.py (~/.amis_rpa/local/bridge.json)."""
 
@@ -2829,6 +2920,7 @@ class BridgeClient:
         body: Optional[Mapping[str, Any]] = None,
         *,
         timeout: float = 5.0,
+        error_body: bool = False,
     ) -> Dict[str, Any]:
         info = self._info()
         if not info:
@@ -2843,6 +2935,13 @@ class BridgeClient:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if error_body:
+                try:
+                    return json.loads(exc.read().decode("utf-8"))
+                except Exception:
+                    pass
+            raise ProtocolError(f"AMIS bridge returned HTTP {exc.code} for {path}", code="internal", command=path) from exc
         except urllib.error.URLError as exc:
             raise ProtocolError(f"Failed to reach AMIS bridge: {exc}", code="internal", command=path) from exc
 
@@ -2866,8 +2965,24 @@ class BridgeClient:
         ctl: Union[str, os.PathLike, None] = None,
         wait_sec: float = 6.0,
         show_if_running: bool = False,
+        elevated: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        """Start the bridge if needed.
+
+        elevated=None (default) decides by itself: when AMIS runs elevated and this process does not,
+        the bridge is relaunched as administrator (one UAC prompt the user must accept) so it can relay
+        amis_ctl commands past UIPI. True forces that, False never elevates.
+        """
         st = self.state()
+        if st is not None and not st.get("elevated"):
+            want = self._amis_needs_elevation(ctl) if elevated is None else elevated
+            if want and not _process_elevated():
+                self.shutdown()
+                st = None
+        if st is None:
+            want = self._amis_needs_elevation(ctl) if elevated is None else elevated
+            if want and not _process_elevated():
+                return self._launch_elevated(open_ui=open_ui, port=port, ctl=ctl)
         if st is not None:
             if open_ui and show_if_running:
                 try:
@@ -2904,6 +3019,61 @@ class BridgeClient:
                 return st
             time.sleep(0.12)
         raise ProtocolError("Timed out waiting for amis_bridge to start", code="timeout", command="bridge")
+
+    @staticmethod
+    def _amis_needs_elevation(ctl: Union[str, os.PathLike, None]) -> bool:
+        if _process_elevated():
+            return False
+        try:
+            st = _parse_status(run_once("status", {}, ctl=ctl, timeout=10.0, transport="local"))
+        except AmisRpaError:
+            return False
+        return _needs_elevated_bridge(st)
+
+    def _launch_elevated(
+        self,
+        *,
+        open_ui: bool,
+        port: int,
+        ctl: Union[str, os.PathLike, None],
+        wait_sec: float = 90.0,
+    ) -> Dict[str, Any]:
+        bridge_script = Path(__file__).resolve().parent / "amis_bridge.py"
+        if not bridge_script.is_file():
+            raise ProtocolError(f"amis_bridge.py not found: {bridge_script}", code="internal", command="bridge")
+        cmd = find_ctl(ctl)
+        ctl_arg = cmd[-1] if len(cmd) == 2 and cmd[-1].lower().endswith(".py") else cmd[0]
+        args = [str(bridge_script), "--port", str(port), "--local-dir", str(self._store.root), "--ctl", str(Path(ctl_arg).resolve())]
+        if not open_ui:
+            args.append("--no-ui")
+        rc = _shell_execute_runas(sys.executable, subprocess.list2cmdline(args), str(bridge_script.parent))
+        if rc <= 32:
+            raise AccessDeniedError(
+                f"관리자 bridge를 실행하지 못했습니다. UAC 승인이 거부되었거나 실행에 실패했습니다 (code={rc}).",
+                code="elevation_cancelled",
+                command="bridge",
+            )
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            st = self.state()
+            if st is not None and st.get("elevated"):
+                return st
+            time.sleep(0.25)
+        raise TimeoutError("관리자 bridge가 시작되지 않았습니다 (UAC 대기 시간 초과)", code="timeout", command="bridge")
+
+    def ctl(
+        self,
+        command: str,
+        params: Optional[Mapping[str, Any]] = None,
+        *,
+        timeout: float = 30.0,
+        stop_epoch: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Relay one amis_ctl command through the bridge (raw response; caller raises on ok=false)."""
+        body: Dict[str, Any] = {"command": command, "params": dict(params or {}), "timeout_sec": float(timeout)}
+        if stop_epoch is not None:
+            body["stop_epoch"] = int(stop_epoch)
+        return self._http("POST", "/api/ctl", body, timeout=float(timeout) + 5.0, error_body=True)
 
     def show_ui(self, *, expanded: Optional[bool] = None, activate: bool = True) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"activate": bool(activate)}
@@ -3079,19 +3249,26 @@ def _status_blockers(st: StatusInfo) -> List[str]:
 _BLOCKER_HINTS = {
     "amis_ctl_not_found": "scripts/bin/amis_ctl.exe가 없습니다. 스킬 설치 상태를 사용자에게 확인하세요.",
     "isolated_desktop": "격리(샌드박스) 데스크톱이라 AMIS 창이 보이지 않습니다. 샌드박스 밖 호스트·관리자 권한 환경에서 실행하도록 안내하세요.",
-    "access_denied": "AMIS는 관리자 권한, 현재 터미널은 일반 권한입니다. 관리자 권한 터미널에서 다시 실행하도록 요청하세요(권한 우회 금지).",
+    "access_denied": "AMIS는 관리자 권한, 현재 터미널은 일반 권한입니다. 사용자에게 'UAC 창이 뜨면 예를 눌러 주세요'라고 안내한 뒤 `amis_rpa.py bridge start --elevated`를 실행하고 context를 다시 실행하세요. 사용자가 거부하면 관리자 권한 터미널 사용을 요청하세요(권한 우회 금지).",
     "amis_not_running": "AMIS3 창이 없습니다. AMIS 실행·로그인 후 다시 context를 실행하세요.",
     "pending_message_box": "AMessageBox가 열려 있습니다. 임의로 확인을 누르지 말고 사용자에게 처리를 확인하세요.",
 }
 
 
-def context(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
+def context(
+    *,
+    ctl: Any = None,
+    local_dir: Union[str, os.PathLike, None] = None,
+    elevate: bool = True,
+) -> Dict[str, Any]:
     """One call to learn where things stand before any AMIS work.
 
     Combines readiness (`preflight` blockers), open work windows with the one active inside AMIS,
     the focused control (name only, never values), popups/message boxes, local recipes/locators
     matching the open screens, the inbox count, and ordered `next_steps` hints.
     Never raises for environment problems: they come back as `ready: false` + `blockers`.
+    When AMIS runs elevated and this process does not, it first starts the elevated bridge
+    (one UAC prompt) and reads through it, unless `elevate=False`.
     """
     store = RecipeStore(local_dir)
     bc = BridgeClient(local_dir)
@@ -3099,9 +3276,24 @@ def context(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None)
     warnings: List[str] = []
     st_dict: Optional[Dict[str, Any]] = None
     surf: Dict[str, Any] = {}
+    via = "local"
+    elevation: Optional[str] = None
     try:
-        with AmisSession(ctl, use_bridge=False) as amis:
+        with AmisSession(ctl, use_bridge=False, bridge=bc) as amis:
             st = amis.status()
+            via = amis.via
+            if elevate and via == "local" and _needs_elevated_bridge(st):
+                try:
+                    # With the toolbar: it is the resident middleware (emergency stop) and a headless bridge cannot add a UI later.
+                    bc.ensure_started(open_ui=True, ctl=ctl, elevated=True)
+                    amis.close()
+                    amis = AmisSession(ctl, use_bridge=False, transport="bridge", bridge=bc)
+                    st = amis.status()
+                    via = amis.via
+                    elevation = "started"
+                except AmisRpaError as exc:
+                    elevation = exc.code
+                    warnings.append(f"관리자 bridge 실행 실패({exc.code}): {exc.message}")
             blockers = _status_blockers(st)
             warnings.extend(st.warnings)
             st_dict = {
@@ -3182,6 +3374,8 @@ def context(*, ctl: Any = None, local_dir: Union[str, os.PathLike, None] = None)
         "ok": True,
         "ready": not blockers,
         "blockers": blockers,
+        "via": via,
+        "elevation": elevation,
         "status": st_dict,
         "active_screen_code": active_code,
         "active_name": str(surf.get("active_name", "")),

@@ -161,7 +161,7 @@ def _parse_arg_pairs(pairs: Sequence[str]) -> Dict[str, Any]:
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
         "권장 워크플로우:\n"
-        "  1) amis_rpa.py context                                # 준비 상태·활성 화면·맞는 레시피·다음 단계를 한 번에\n"
+        "  1) amis_rpa.py context                                # 준비 상태·활성 화면·다음 단계 (AMIS가 관리자면 관리자 bridge 자동 실행, UAC 1회)\n"
         "  2) amis_rpa.py tree --screen-code ACTIVE [-i]         # 활성 화면 compact 스냅샷 + @sXXXX:eN 발급\n"
         "  3) amis_rpa.py table-query @sXXXX:e3 --where \"D=Y\"    # Ref 또는 --screen-code 로 표 조회\n"
         "  4) amis_rpa.py locators promote @sXXXX:e5 --save S N  # 검증된 Ref를 영구 Locator로 승격\n"
@@ -187,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="작업 전 1회: 준비 상태·열린 창과 활성 화면·포커스·팝업·맞는 레시피/Locator·inbox·다음 단계",
     )
     _add_ctl_opt(p_ctx)
+    p_ctx.add_argument("--no-elevate", action="store_true", help="AMIS가 관리자 권한이어도 관리자 bridge(UAC)를 자동 실행하지 않음")
 
     # 2. status
     p_st = sub.add_parser("status", help="현재 UIPI 권한·AMIS 실행 상태·AMessageBox 여부 조회")
@@ -331,6 +332,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("action", choices=["start", "status", "stop"])
     p_br.add_argument("--no-ui", action="store_true")
     p_br.add_argument("--port", type=int, default=0)
+    p_br_el = p_br.add_mutually_exclusive_group()
+    p_br_el.add_argument("--elevated", dest="elevated", action="store_const", const=True, default=None,
+                         help="관리자 권한으로 실행(UAC 승인 1회). 기본: AMIS가 관리자 권한이면 자동")
+    p_br_el.add_argument("--no-elevate", dest="elevated", action="store_const", const=False, help="관리자 실행 안 함")
 
     # 16. stop
     sub.add_parser("stop", help="미들웨어 긴급중지 트리거 (녹화/하이라이트/실행 세션 즉시 중단)")
@@ -440,7 +445,7 @@ def main(argv: Sequence[str]) -> int:
             _print_json(amis_rpa.preflight(ctl=ctl))
             return 0
         if cmd == "context":
-            _print_json(amis_rpa.context(ctl=ctl))
+            _print_json(amis_rpa.context(ctl=ctl, elevate=not args.no_elevate))
             return 0
         if cmd == "status":
             _print_json({"ok": True, "data": asdict(amis_rpa.status(ctl=ctl))})
@@ -663,12 +668,13 @@ def main(argv: Sequence[str]) -> int:
         if cmd == "bridge":
             bc = amis_rpa.BridgeClient()
             if args.action == "start":
-                _print_json({"ok": True, "state": bc.ensure_started(open_ui=not args.no_ui, port=args.port, ctl=ctl, show_if_running=not args.no_ui)})
+                _print_json({"ok": True, "state": bc.ensure_started(open_ui=not args.no_ui, port=args.port, ctl=ctl, show_if_running=not args.no_ui, elevated=args.elevated)})
             elif args.action == "stop":
                 _print_json({"ok": True, "stopped": bc.shutdown()})
             else:
                 st = bc.state()
-                _print_json({"ok": st is not None, "running": st is not None, "state": st})
+                via = amis_rpa._choose_transport("auto", amis_rpa._process_elevated(), st)
+                _print_json({"ok": st is not None, "running": st is not None, "elevated": bool(st and st.get("elevated")), "via": via, "state": st})
             return 0
         if cmd == "stop":
             _print_json(amis_rpa.BridgeClient().emergency_stop())

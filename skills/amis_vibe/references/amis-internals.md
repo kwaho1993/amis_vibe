@@ -21,6 +21,8 @@ AMIS3(WinForms + MSAA 프록시 기반)를 UI Automation으로 안정적으로 �
 
 ## 4. UIPI 권한 (관리자 권한) 및 데스크톱 격리
 - AMIS3가 관리자 권한(Elevated)으로 실행 중이면 `amis_ctl.exe` 및 호출 Python 프로세스도 **관리자 권한**이어야 UIA 접근과 `SendInput` 키/마우스 입력이 동작합니다. 일반 권한에서 접근하면 `access_denied`(종료 코드 6)로 차단됩니다.
+- **관리자 bridge 경유**: 에이전트를 일반 권한으로 둔 채 쓰려면 `amis_bridge.py`를 관리자로 한 번 띄우고(`context`/`bridge start`가 자동으로 수행, UAC 1회) 명령을 127.0.0.1 HTTP로 중계합니다. 로컬 HTTP는 UIPI 대상이 아닙니다. 관리자 권한은 bridge 프로세스만 가지며, 중계는 허용된 `amis_ctl` 명령으로 제한됩니다.
+- **남는 위험**: bridge 스크립트와 `amis_ctl.exe`가 사용자 쓰기 가능 폴더에 있으면, 일반 권한 악성코드가 파일을 바꿔 다음 관리자 실행 때 관리자로 실행될 수 있습니다. 관리자 터미널에서 같은 스크립트를 실행하는 것과 같은 수준의 위험입니다.
 - **샌드박스 데스크톱 격리 주의**: 에이전트가 Windows 샌드박스(예: `WinSta0\exebox-...`) 안에서 명령을 실행하면 `WinSta0\Default`에 있는 실제 AMIS3 창이 `EnumWindows` / UIA에 전혀 보이지 않습니다(`amis_ctl status`에서 `desktop_is_default: false`, `amis_process_running: true`, `amis_running: false`로 진단됨). 이 경우 샌드박스 밖의 호스트 관리자 권한 환경에서 실행해야 합니다.
 - 참고: `WindowInteractionState == 0`을 "다른 마스크에 있음"으로 오해석하지 마세요. 창 열기는 `Ctrl+Space` → `globalSearchPanelControl`의 세 번째 `EditControl`에 화면코드 입력 + `Enter` 흐름을 사용합니다.
 

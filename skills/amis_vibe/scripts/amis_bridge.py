@@ -825,6 +825,104 @@ def _capture_keys_for_mode(mode: str) -> bool:
     return mode == "passthrough"
 
 
+def _process_elevated() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+# amis_ctl serve commands the bridge relays for non-elevated agents (`POST /api/ctl`).
+# Only what amis_rpa.AmisSession / run_once send; never serve/quit/record-stream.
+CTL_PROXY_COMMANDS = frozenset({
+    "status", "windows", "tree", "find", "read", "click", "input", "dropdown",
+    "open-window", "pick", "popups", "popup-check", "popup-row",
+    "table-read", "table-observe", "table-click-row", "highlight", "highlight-clear",
+})
+CTL_PROXY_MAX_TIMEOUT = 120.0
+
+
+def _ctl_error(code: str, message: str, command: str = "") -> Dict[str, Any]:
+    return {"ok": False, "command": command, "error": {"code": code, "message": message}, "warnings": []}
+
+
+class CtlServeProxy:
+    """One long-lived `amis_ctl serve` owned by the bridge, shared by all relayed requests.
+
+    The command line is fixed when the bridge starts; requests can only pick a command name
+    from CTL_PROXY_COMMANDS and its params, never the executable.
+    """
+
+    def __init__(self, ctl_cmd: Sequence[str]) -> None:
+        self.ctl_cmd = list(ctl_cmd)
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._lock = threading.Lock()
+        self._next_id = 1
+
+    def _ensure(self) -> subprocess.Popen[str]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                self.ctl_cmd + ["serve"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        return self._proc
+
+    def request(self, command: str, params: Mapping[str, Any], timeout: float) -> Dict[str, Any]:
+        with self._lock:
+            try:
+                proc = self._ensure()
+            except OSError as exc:
+                return _ctl_error("internal", f"amis_ctl 실행 실패: {exc}", command)
+            assert proc.stdin is not None and proc.stdout is not None
+            req_id = self._next_id
+            self._next_id += 1
+            try:
+                proc.stdin.write(json.dumps({"id": req_id, "command": command, "params": dict(params)}, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self.close()
+                return _ctl_error("internal", f"amis_ctl serve 쓰기 실패: {exc}", command)
+            box: Dict[str, str] = {}
+            reader = threading.Thread(target=lambda: box.__setitem__("line", proc.stdout.readline()), daemon=True)  # type: ignore[union-attr]
+            reader.start()
+            reader.join(timeout)
+            if reader.is_alive():
+                self.close()
+                return _ctl_error("timeout", f"amis_ctl serve timed out after {timeout}s on '{command}'", command)
+            line = box.get("line", "")
+            if not line:
+                self.close()
+                return _ctl_error("internal", "amis_ctl serve closed stdout unexpectedly", command)
+            try:
+                return json.loads(line)
+            except ValueError as exc:
+                return _ctl_error("internal", f"Invalid response from amis_ctl: {exc}", command)
+
+    def close(self) -> None:
+        # No lock: emergency_stop must be able to kill a request that is still waiting.
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+
+
 class BridgeState:
     """Thread-safe state machine coordinating prompts, recording, highlights, inbox, history, and jobs."""
 
@@ -841,6 +939,8 @@ class BridgeState:
         self.local_dir = local_dir
         self.local_dir.mkdir(parents=True, exist_ok=True)
         self.ctl_cmd = ctl_cmd
+        self.ctl_proxy = CtlServeProxy(ctl_cmd)
+        self.elevated = _process_elevated()
         self.token = token
         self.title_marker = title_marker
         self.bridge_file = self.local_dir / "bridge.json"
@@ -906,6 +1006,7 @@ class BridgeState:
             "url": self.url,
             "title_marker": self.title_marker,
             "toolbar_hwnd": self.toolbar_hwnd,
+            "elevated": self.elevated,
         }
         tmp = self.bridge_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1026,6 +1127,7 @@ class BridgeState:
                 "ui_attached": self._ui_host is not None,
                 "ui_visible": self._ui_host.is_window_visible() if self._ui_host else False,
                 "pid": os.getpid(),
+                "elevated": self.elevated,
             }
 
     def subscribe_sse(self) -> queue.Queue:
@@ -1524,6 +1626,7 @@ class BridgeState:
             self.status = "stopped"
 
         self._stop_record_proc()
+        self.ctl_proxy.close()
         self._sync_highlights_async([])
 
         killed: List[int] = []
@@ -1547,6 +1650,27 @@ class BridgeState:
         self.broadcast({"type": "notice", "message": "긴급중지가 실행되었습니다."})
         self.broadcast()
         return {"ok": True, "stop_epoch": epoch, "killed_pids": killed}
+
+    def proxy_ctl(self, body: Mapping[str, Any]) -> tuple[int, Dict[str, Any]]:
+        """Relay one amis_ctl command for a (possibly non-elevated) agent. Returns (http_status, response)."""
+        command = str(body.get("command") or "")
+        if command not in CTL_PROXY_COMMANDS:
+            return 400, _ctl_error("usage", f"bridge가 중계하지 않는 명령입니다: {command or '(없음)'}", command)
+        params = body.get("params") or {}
+        if not isinstance(params, dict):
+            return 400, _ctl_error("usage", "params는 JSON 객체여야 합니다", command)
+        try:
+            epoch = body.get("stop_epoch")
+            epoch = None if epoch is None else int(epoch)
+            timeout = float(body.get("timeout_sec") or 30.0)
+        except (TypeError, ValueError):
+            return 400, _ctl_error("usage", "stop_epoch/timeout_sec 형식이 잘못되었습니다", command)
+        with self.lock:
+            current = self.stop_epoch
+        if epoch is not None and epoch < current:
+            return 200, _ctl_error("emergency_stop", "긴급중지 이후의 요청이라 거부했습니다. 새 세션으로 다시 시작하세요.", command)
+        timeout = min(max(timeout, 1.0), CTL_PROXY_MAX_TIMEOUT)
+        return 200, self.ctl_proxy.request(command, params, timeout)
 
     def register_job(self, pid: int, label: str = "") -> Dict[str, Any]:
         with self.lock:
@@ -1801,6 +1925,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         if path == "/api/interact":
             self._send_json(st.interact(body))
+        elif path == "/api/ctl":
+            code, res = st.proxy_ctl(body)
+            self._send_json(res, status=code)
         elif path == "/api/prompt/switch-to-pick":
             self._send_json({"ok": True, "state": st.switch_prompt_to_pick()})
         elif path == "/api/record/start":
@@ -1913,6 +2040,7 @@ def run_bridge(
     finally:
         state.stop_event.set()
         state._stop_record_proc()
+        state.ctl_proxy.close()
         if state.active_prompt is not None:
             state.cancel()
         if tray_icon is not None:
@@ -1930,9 +2058,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--no-ui", action="store_true", help="Do not launch Edge floating toolbar")
     parser.add_argument("--ctl", default="", help="Override amis_ctl path")
+    parser.add_argument("--local-dir", default="", help="Local state dir (passed explicitly when relaunched elevated via UAC)")
     args = parser.parse_args(argv)
     ctl = resolve_ctl_cmd([args.ctl] if args.ctl else None)
-    return run_bridge(port=args.port, open_ui=not args.no_ui, ctl_cmd=ctl)
+    local_dir = Path(args.local_dir) if args.local_dir else None
+    return run_bridge(port=args.port, open_ui=not args.no_ui, ctl_cmd=ctl, local_dir=local_dir)
 
 
 if __name__ == "__main__":
