@@ -557,18 +557,31 @@ class AmisRpaTests(unittest.TestCase):
                 self.assertIsNotNone(popped)
                 self.assertEqual(client.inbox_list(), [])
 
-                # 2b. Prompt history: persisted independently from inbox, reuse with updated note, load, delete, clear
+                # 2b. Bidirectional Prompt history: AI->User (choice interact) + User->AI (pre-capture), filtering, reuse, load, delete, clear
+                ai_hist = client._http("GET", "/api/history?direction=ai_to_user")
+                self.assertEqual(ai_hist["count"], 1)
+                self.assertEqual(ai_hist["entries"][0]["direction"], "ai_to_user")
+                self.assertEqual(ai_hist["entries"][0]["prompt_mode"], "choice")
+                self.assertEqual(ai_hist["entries"][0]["question"], "어느 버튼인가요?")
+                self.assertEqual(ai_hist["entries"][0]["selected_label"], "빨강 · 조회")
+                self.assertEqual(ai_hist["entries"][0]["note"], "조회 후 3행 확인")
+                self.assertEqual(ai_hist["entries"][0]["outcome"], "answered")
+
+                user_hist = client._http("GET", "/api/history?direction=user_to_ai")
+                self.assertEqual(user_hist["count"], 1)
+                orig_id = user_hist["entries"][0]["id"]
+                self.assertEqual(user_hist["entries"][0]["direction"], "user_to_ai")
+                self.assertEqual(user_hist["entries"][0]["record_mode"], "passthrough")
+
                 hist_res = client._http("GET", "/api/history")
-                self.assertEqual(hist_res["count"], 1)
-                orig_id = hist_res["entries"][0]["id"]
-                self.assertEqual(hist_res["entries"][0]["record_mode"], "passthrough")
+                self.assertEqual(hist_res["count"], 2)
 
                 reused = client._http("POST", "/api/history/reuse", {"id": orig_id, "note": "설명만 바꾼 프롬프트"})
                 self.assertTrue(reused["ok"])
                 self.assertIn("설명만 바꾼 프롬프트", reused["summary"])
                 self.assertEqual(len(client.inbox_list()), 1)
                 hist_after = client._http("GET", "/api/history")
-                self.assertEqual(hist_after["count"], 2)
+                self.assertEqual(hist_after["count"], 3)
                 self.assertEqual(hist_after["entries"][1]["note"], "요소1과 요소2가 같으면 대기")
 
                 loaded = client._http("POST", "/api/history/load", {"id": orig_id})
@@ -581,9 +594,9 @@ class AmisRpaTests(unittest.TestCase):
 
                 del_res = client._http("POST", "/api/history/delete", {"id": orig_id})
                 self.assertTrue(del_res["deleted"])
-                self.assertEqual(del_res["count"], 1)
+                self.assertEqual(del_res["count"], 2)
                 clr_res = client._http("POST", "/api/history/clear", {})
-                self.assertEqual(clr_res["cleared"], 1)
+                self.assertEqual(clr_res["cleared"], 2)
                 self.assertEqual(client._http("GET", "/api/history")["count"], 0)
 
                 # 3. Emergency stop propagates to attached AmisSession
@@ -605,16 +618,122 @@ class AmisRpaTests(unittest.TestCase):
                     self.assertIn("히스토리", html)
                     self.assertIn("btn-emergency", html)
                     self.assertNotIn("captureKeysChk", html)
+                    self.assertNotIn("inboxBadge", html)
                 with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/toolbar.js", timeout=2.0) as r:
                     js = r.read().decode("utf-8")
                     self.assertIn("프롬프트 복사", js)
+                    self.assertIn("AI → 나", js)
+                    self.assertIn("나 → AI", js)
                     self.assertIn('"일시정지"', js)
                     self.assertIn('"녹화"', js)
                     self.assertNotIn("captureKeysChk", js)
+                    self.assertNotIn("inboxBadge", js)
                 with urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/toolbar.css", timeout=2.0) as r:
                     css = r.read().decode("utf-8")
                     self.assertIn("--emergency:", css)
                     self.assertIn(".btn-record-lg", css)
+                    self.assertNotIn(".inbox-badge", css)
+
+                import amis_bridge
+                edge_args = amis_bridge.build_edge_app_args("msedge.exe", "http://127.0.0.1:1/", Path(tmp) / "edge_profile", 320, 76, 10, 10)
+                for flag in ("--disable-component-update", "--disable-background-networking", "--no-pings", "--disable-sync", "--disable-extensions"):
+                    self.assertIn(flag, edge_args)
+
+                # 5. Headless UI show/hide endpoints & BridgeState/Win32ToolbarHost tray/relaunch logic
+                show_res = client.show_ui(expanded=True, activate=False)
+                self.assertTrue(show_res["ok"])
+                self.assertEqual(show_res["action"], "headless")
+                hide_res = client.hide_ui()
+                self.assertTrue(hide_res["ok"])
+                self.assertFalse(hide_res["hidden"])
+
+                cap_dir = Path(tmp) / "inbox_cap"
+                cap_state = amis_bridge.BridgeState(cap_dir, [sys.executable], "tok", "AMIS")
+                cap_state._save_inbox([{"id": f"e{i:02d}"} for i in range(65)])
+                saved_inbox = cap_state._load_inbox()
+                self.assertEqual(len(saved_inbox), amis_bridge.BridgeState.MAX_INBOX)
+                self.assertEqual(saved_inbox[0]["id"], "e15")
+                self.assertEqual(saved_inbox[-1]["id"], "e64")
+
+                # 5b. BridgeState wakes UI only on interact(), never on set_working_status()
+                stub_calls: list[tuple] = []
+
+                class _FakeHost:
+                    def is_window_visible(self) -> bool:
+                        return False
+
+                    def ensure_visible(self, *, expanded=None, activate: bool = False):
+                        stub_calls.append(("ensure_visible", expanded, activate))
+                        return {"action": "shown", "hwnd": 1}
+
+                    def resize(self, expanded: bool) -> None:
+                        stub_calls.append(("resize", expanded))
+
+                    def hide(self) -> bool:
+                        stub_calls.append(("hide",))
+                        return True
+
+                cap_state.attach_ui_host(_FakeHost())  # type: ignore[arg-type]
+                cap_state.set_working_status("working")
+                self.assertEqual([c for c in stub_calls if c[0] == "ensure_visible"], [])
+
+                def _answer_soon():
+                    time.sleep(0.05)
+                    cap_state.submit({"selected_id": "ok", "selected_label": "확인", "note": ""})
+
+                t_wakeup = threading.Thread(target=_answer_soon, daemon=True)
+                t_wakeup.start()
+                cap_state.interact({"mode": "choice", "question": "계속할까요?", "options": [{"id": "ok", "label": "확인"}]})
+                t_wakeup.join(timeout=2.0)
+                self.assertIn(("ensure_visible", True, False), stub_calls)
+                self.assertIn(("resize", False), stub_calls)
+
+                # 5c. Win32ToolbarHost standard minimize vs close/relaunch/toggle state transitions
+                host = amis_bridge.Win32ToolbarHost(Path(tmp), "AMIS_TEST")
+                host._url = "http://127.0.0.1:1/?token=t"
+                win_state = {"alive": False, "visible": False, "iconic": False, "hwnd": 1001, "sw_calls": [], "bounds_calls": [], "starts": 0}
+                host._is_window_handle_alive = lambda h: bool(h) and win_state["alive"]  # type: ignore[method-assign]
+                host._is_window_handle_visible = lambda h: bool(h) and win_state["visible"]  # type: ignore[method-assign]
+                host._is_window_handle_iconic = lambda h: bool(h) and win_state["iconic"]  # type: ignore[method-assign]
+                host._find_window_by_marker = lambda include_hidden=False: win_state["hwnd"] if (win_state["alive"] and (include_hidden or win_state["visible"])) else 0  # type: ignore[method-assign]
+                host._show_window = lambda h, cmd: win_state["sw_calls"].append((h, cmd))  # type: ignore[method-assign]
+                host._set_foreground = lambda h: win_state["sw_calls"].append(("fg", h))  # type: ignore[method-assign]
+                host._apply_bounds = lambda h, exp, activate=False: win_state["bounds_calls"].append((h, exp, activate))  # type: ignore[method-assign]
+                host.start = lambda url: (win_state.__setitem__("starts", win_state["starts"] + 1) or True)  # type: ignore[method-assign]
+
+                # Closed via OS X -> auto-relaunch once + launch cooldown guards second call
+                res_relaunch = host.ensure_visible(expanded=True, activate=False)
+                self.assertEqual(res_relaunch["action"], "relaunched")
+                self.assertEqual(win_state["starts"], 1)
+                res_cool = host.ensure_visible(expanded=True, activate=False)
+                self.assertEqual(res_cool["action"], "launching")
+                self.assertEqual(win_state["starts"], 1)
+
+                # Minimized in Taskbar -> passive resize does NOT un-minimize; interact/tray restores via SW_RESTORE (9)
+                win_state.update({"alive": True, "visible": True, "iconic": True})
+                host.hwnd = win_state["hwnd"]
+                host.resize(False)
+                self.assertEqual(win_state["sw_calls"], [])
+                self.assertEqual(win_state["bounds_calls"], [])
+                res_restore = host.ensure_visible(expanded=True, activate=True)
+                self.assertEqual(res_restore["action"], "shown")
+                self.assertIn((1001, 9), win_state["sw_calls"])
+                self.assertIn(("fg", 1001), win_state["sw_calls"])
+                self.assertEqual(win_state["starts"], 1)
+
+                # Visible -> toggle hides via SW_HIDE (0); hidden -> toggle shows via SW_SHOW (5)
+                win_state["iconic"] = False
+                win_state["sw_calls"].clear()
+                self.assertEqual(host.toggle()["action"], "hidden")
+                self.assertIn((1001, 0), win_state["sw_calls"])
+                win_state["visible"] = False
+                self.assertEqual(host.toggle()["action"], "shown")
+                self.assertIn((1001, 5), win_state["sw_calls"])
+
+                # Tray icon 32-bit BGRA bitmap buffer check
+                bgra = amis_bridge._build_tray_icon_bgra(16)
+                self.assertEqual(len(bgra), 16 * 16 * 4)
+                self.assertTrue(any(bgra[i + 3] == 255 for i in range(0, len(bgra), 4)))
             finally:
                 client.shutdown()
                 if old_env is None:
@@ -966,6 +1085,194 @@ class AmisRpaTests(unittest.TestCase):
         pop_data = json.loads(pop_only.stdout)
         self.assertEqual(pop_data["count"], 1)
         self.assertEqual(pop_data["surfaces"][0]["kind"], "popup")
+
+    def test_app_pack_store_export_import_and_prefs(self) -> None:
+        import io
+        import zipfile
+        import amis_app_pack
+
+        dir_a = Path(self.tmp.name) / "local_a"
+        dir_b = Path(self.tmp.name) / "local_b"
+        store_a = amis_app_pack.AppPackStore(dir_a)
+        store_b = amis_app_pack.AppPackStore(dir_b)
+
+        rec_code = (
+            'from amis_rpa import Locator\n'
+            'def run(amis, flag: str = "Y"):\n'
+            '    return amis.table_query(Locator.screen("VQUERY01S").depth(6, control_type="TableControl"), where=[f"D={flag}"], select=["검사코드", "D"])\n'
+            'def post_check(amis, result, flag: str = "Y"):\n'
+            '    return {"ok": result.get("ok", False)}\n'
+        )
+        store_a.recipes.save_locator("VQUERY01S", "main_tbl", amis_rpa.Locator.screen("VQUERY01S").path(0, 1))
+        store_a.recipes.save_recipe("query_d", rec_code, screen_codes=["VQUERY01S"], read_only=True, description="D열 필터")
+        p_a = store_a.create_pack_from_recipe("query_d", name="D열 필터", action_label="필터 조회")
+        self.assertTrue((p_a / "locators.json").is_file())
+
+        _, warns = amis_app_pack.validate_manifest({
+            "id": "many_inputs",
+            "name": "많음",
+            "inputs": [{"name": f"f{i}", "type": "text"} for i in range(4)],
+        })
+        self.assertEqual(len(warns), 1)
+        with self.assertRaises(amis_rpa.PhiLiteralError):
+            store_a.save_pack(
+                {"id": "bad_phi", "name": "PHI", "read_only": True},
+                'def run(amis):\n    pid = "900101-1234567"\n    return pid\n',
+            )
+
+        store_a.save_pack(
+            {
+                "id": "pack_b",
+                "name": "상태 변경 팩",
+                "version": "1.2.0",
+                "screen_codes": ["VSNAP01S"],
+                "read_only": False,
+                "side_effects": "조회 버튼 클릭",
+                "inputs": [],
+                "settings": [{"name": "mode", "label": "클릭 방식", "type": "text", "default": "auto"}],
+                "result_view": {"type": "cards"},
+            },
+            'from amis_rpa import Locator\n'
+            'def run(amis, mode: str = "auto"):\n'
+            '    return amis.click(Locator.screen("VSNAP01S").path(0, 0), mode=mode)\n'
+            'def post_check(amis, result):\n'
+            '    return {"ok": bool(result.get("clicked"))}\n',
+        )
+
+        bundle_path = Path(self.tmp.name) / "shared.amispack.zip"
+        store_a.export_packs(["query_d", "pack_b"], out_path=bundle_path)
+        self.assertTrue(bundle_path.is_file())
+
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as zf:
+            zf.writestr("packs/../evil/manifest.json", "{}")
+        with self.assertRaises(amis_rpa.ProtocolError):
+            store_b.inspect_bundle_bytes(bad_buf.getvalue())
+
+        with self.assertRaises(amis_rpa.ApprovalRequiredError):
+            store_b.import_bundle(bundle_path, approve=False)
+        script = str(Path(__file__).resolve().parent / "amis_rpa.py")
+        env_b = dict(os.environ)
+        env_b["AMIS_RPA_LOCAL_DIR"] = str(dir_b)
+        blocked_cli = subprocess.run(
+            [sys.executable, script, "app", "import", str(bundle_path)],
+            capture_output=True, text=True, encoding="utf-8", env=env_b,
+        )
+        self.assertEqual(blocked_cli.returncode, 3)
+
+        imp = store_b.import_bundle(bundle_path, approve=True, conflict="overwrite")
+        self.assertEqual(len(imp["installed"]), 2)
+        self.assertIn("VQUERY01S", store_b.recipes.list_locators("VQUERY01S"))
+
+        store_b.set_prefs("pack_b", {"mode": "invoke"})
+        store_b.import_bundle(bundle_path, approve=True, conflict="overwrite")
+        self.assertEqual(store_b.get_prefs("pack_b")["mode"], "invoke")
+
+        imp_copy = store_b.import_bundle(bundle_path, approve=True, conflict="copy")
+        copied_ids = [x["id"] for x in imp_copy["installed"]]
+        self.assertIn("pack_b_2", copied_ids)
+        self.assertEqual(store_b.get_pack("pack_b_2")["manifest"]["id"], "pack_b_2")
+
+    def test_app_host_http_run_export_import_and_shortcut(self) -> None:
+        import base64
+        import threading
+        import time
+        import urllib.request
+        import amis_app
+        import amis_app_pack
+
+        local_dir = Path(self.tmp.name) / "app_local"
+        store = amis_app_pack.AppPackStore(local_dir)
+        store.save_pack(
+            {
+                "id": "spec_check",
+                "name": "검체 조회 테스트",
+                "screen_codes": ["VQUERY01S"],
+                "read_only": True,
+                "action_label": "조회 실행",
+                "inputs": [],
+                "settings": [{"name": "flag", "label": "D 필터", "type": "text", "default": "Y"}],
+                "result_view": {"type": "table"},
+            },
+            'from amis_rpa import Locator\n'
+            'def run(amis, flag: str = "Y"):\n'
+            '    return amis.table_query(Locator.screen("VQUERY01S").depth(6, control_type="TableControl"), where=[f"D={flag}"], select=["검사코드", "D"])\n'
+            'def post_check(amis, result, flag: str = "Y"):\n'
+            '    return {"ok": result.get("matched_rows", 0) == 2}\n',
+        )
+
+        sync_dir = amis_app_pack.sync_app_host_runtime(local_dir)
+        self.assertTrue((sync_dir / "amis_app.py").is_file())
+        self.assertTrue((sync_dir / "app_ui" / "index.html").is_file())
+
+        temp_desktop = Path(self.tmp.name) / "desktop"
+        sc_res = amis_app_pack.install_desktop_shortcut(local_dir, shortcut_name="AMIS Test", run_as_admin=True, desktop_dir=temp_desktop)
+        lnk_path = Path(sc_res["shortcut_path"])
+        self.assertTrue(lnk_path.is_file())
+        lnk_bytes = lnk_path.read_bytes()
+        self.assertEqual(lnk_bytes[:4], b"L\x00\x00\x00")
+        self.assertEqual(lnk_bytes[0x15] & 0x20, 0x20)
+
+        token = "testtoken123"
+        state = amis_app.AppHostState(local_dir, self.ctl, token, "AMIS Apps [test]")
+        ui_dir = Path(__file__).resolve().parent / "app_ui"
+        srv = amis_app.AppHttpServer(("127.0.0.1", 0), state, ui_dir)
+        state.port = srv.server_address[1]
+        state.url = f"http://127.0.0.1:{state.port}/?token={token}"
+        state.write_state_file()
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{state.port}"
+
+            def _http(path: str, method: str = "GET", body: dict | None = None):
+                data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+                hdrs = {"X-Amis-Token": token}
+                if data is not None:
+                    hdrs["Content-Type"] = "application/json"
+                req = urllib.request.Request(base + path, data=data, method=method, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=5.0) as r:
+                    return r.read()
+
+            html = _http("/").decode("utf-8")
+            self.assertIn(token, html)
+            self.assertIn("AMIS Apps", html)
+            self.assertIn("btn-emergency", html)
+            js = _http("/app.js").decode("utf-8")
+            self.assertIn("copy_list", js)
+
+            packs_res = json.loads(_http("/api/packs"))
+            self.assertEqual(packs_res["count"], 1)
+
+            prefs_res = json.loads(_http("/api/packs/spec_check/prefs", "POST", {"settings": {"flag": "Y"}}))
+            self.assertEqual(prefs_res["prefs"]["flag"], "Y")
+
+            run_ack = json.loads(_http("/api/packs/spec_check/run", "POST", {"inputs": {}, "settings": {"flag": "Y"}}))
+            self.assertTrue(run_ack["ok"])
+
+            for _ in range(60):
+                h = json.loads(_http("/api/health"))
+                if not h["running"] and h.get("last_run"):
+                    break
+                time.sleep(0.05)
+            last = json.loads(_http("/api/health"))["last_run"]
+            self.assertEqual(last["type"], "run_finished")
+            self.assertTrue(last["verified"])
+            self.assertEqual(last["result"]["matched_rows"], 2)
+
+            zip_bytes = _http("/api/export", "POST", {"pack_ids": ["spec_check"]})
+            b64 = base64.b64encode(zip_bytes).decode("ascii")
+            insp = json.loads(_http("/api/import/inspect", "POST", {"zip_b64": b64}))
+            self.assertTrue(insp["ok"])
+            self.assertEqual(insp["packs"][0]["id"], "spec_check")
+            comm = json.loads(_http("/api/import/commit", "POST", {"zip_b64": b64, "conflict": "copy"}))
+            self.assertTrue(comm["ok"])
+            self.assertEqual(comm["installed"][0]["id"], "spec_check_2")
+        finally:
+            state.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            state.remove_state_file()
 
 
 if __name__ == "__main__":

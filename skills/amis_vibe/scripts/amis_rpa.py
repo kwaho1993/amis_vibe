@@ -2839,9 +2839,16 @@ class BridgeClient:
         port: int = 0,
         ctl: Union[str, os.PathLike, None] = None,
         wait_sec: float = 6.0,
+        show_if_running: bool = False,
     ) -> Dict[str, Any]:
         st = self.state()
         if st is not None:
+            if open_ui and show_if_running:
+                try:
+                    self.show_ui(activate=True)
+                    st = self.state() or st
+                except Exception:
+                    pass
             return st
         bridge_script = Path(__file__).resolve().parent / "amis_bridge.py"
         if not bridge_script.is_file():
@@ -2871,6 +2878,15 @@ class BridgeClient:
                 return st
             time.sleep(0.12)
         raise ProtocolError("Timed out waiting for amis_bridge to start", code="timeout", command="bridge")
+
+    def show_ui(self, *, expanded: Optional[bool] = None, activate: bool = True) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"activate": bool(activate)}
+        if expanded is not None:
+            payload["expanded"] = bool(expanded)
+        return self._http("POST", "/api/ui/show", payload, timeout=3.0)
+
+    def hide_ui(self) -> Dict[str, Any]:
+        return self._http("POST", "/api/ui/hide", {}, timeout=3.0)
 
     def shutdown(self) -> bool:
         if not self._info():
@@ -2963,7 +2979,7 @@ class BridgeClient:
 
 
 def bridge_start(*, open_ui: bool = True, port: int = 0, ctl: Union[str, os.PathLike, None] = None) -> Dict[str, Any]:
-    return BridgeClient().ensure_started(open_ui=open_ui, port=port, ctl=ctl)
+    return BridgeClient().ensure_started(open_ui=open_ui, port=port, ctl=ctl, show_if_running=open_ui)
 
 
 def bridge_stop() -> bool:

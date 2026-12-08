@@ -12,7 +12,6 @@
     <div class="pill-status" id="pillStatusBtn" title="툴바 펼치기">
       <span id="pillDot" class="status-dot idle"></span>
       <span id="pillStatusText" class="pill-text">대기중</span>
-      <span id="inboxBadge" class="inbox-badge hidden">0</span>
     </div>
     <button id="pillPickBtn" class="btn btn-soft btn-xs" title="AMIS 화면 요소 찍기 / 시퀀스 녹화">요소 찍기</button>
     <button id="pillStopBtn" class="btn btn-emergency btn-xs" title="진행 중인 작업·녹화·테두리 즉시 중단">■ 중지</button>
@@ -72,7 +71,11 @@
 
         <div id="historyPanel" class="history-panel hidden">
           <div class="history-header">
-            <span class="history-title">최근 프롬프트</span>
+            <div class="history-filters" role="group" aria-label="방향 필터">
+              <button type="button" id="histFilterAllBtn" class="filter-pill active">전체</button>
+              <button type="button" id="histFilterUserBtn" class="filter-pill">나 → AI</button>
+              <button type="button" id="histFilterAiBtn" class="filter-pill">AI → 나</button>
+            </div>
             <button id="clearHistoryBtn" type="button" class="btn btn-ghost btn-xs hidden">전체 비우기</button>
           </div>
           <div id="historyList" class="history-list"></div>

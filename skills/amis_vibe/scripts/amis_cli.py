@@ -5,9 +5,12 @@ import argparse
 from dataclasses import asdict
 import json
 from pathlib import Path
+import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+import amis_app_pack
 import amis_rpa
 
 
@@ -361,6 +364,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--approve", action="store_true", help="read_only=False 상태 변경 레시피 실행 승인")
     p_run.add_argument("--no-bridge", action="store_true", help="미들웨어 브릿지 등록 비활성화")
 
+    # 20. app (AMIS Apps desktop WebView host & .amispack.zip bundler)
+    p_app = sub.add_parser("app", help="AMIS Apps 데스크톱 실행·바로가기·기능팩(.amispack.zip) 관리")
+    app_sub = p_app.add_subparsers(dest="app_action", required=True, metavar="<action>")
+
+    p_app_st = app_sub.add_parser("start", help="AMIS Apps WebView 앱 실행 (단일 인스턴스)")
+    _add_ctl_opt(p_app_st)
+    p_app_st.add_argument("--no-ui", action="store_true")
+    p_app_st.add_argument("--port", type=int, default=0)
+    p_app_st.add_argument("--foreground", action="store_true", help="백그라운드로 띄우지 않고 현재 프로세스에서 실행")
+
+    app_sub.add_parser("stop", help="실행 중인 AMIS Apps 호스트 종료")
+    app_sub.add_parser("status", help="AMIS Apps 실행 상태 및 설치된 기능팩 수 조회")
+
+    p_app_sc = app_sub.add_parser("install-shortcut", help="자립형 app_host 동기화 + 바탕화면 바로가기(.lnk) 설치")
+    p_app_sc.add_argument("--name", default="AMIS Apps", help="바로가기 이름")
+    p_app_sc.add_argument("--no-admin", action="store_true", help="관리자 권한 실행 플래그 끄기")
+    p_app_sc.add_argument("--desktop-dir", default="", help="바탕화면 폴더 재정의(테스트용)")
+
+    app_sub.add_parser("list", help="설치된 기능 팩 목록 조회 (~/.amis_rpa/local/apps/)")
+
+    p_app_val = app_sub.add_parser("validate", help="기능 팩 폴더 또는 .amispack.zip 정적/PHI 검증")
+    p_app_val.add_argument("target", help="기능 팩 폴더 경로 또는 .amispack.zip 경로")
+
+    p_app_cr = app_sub.add_parser("create-from-recipe", help="저장된 레시피를 앱 기능 팩으로 변환")
+    p_app_cr.add_argument("recipe", help="레시피 이름")
+    p_app_cr.add_argument("--id", dest="pack_id", default="")
+    p_app_cr.add_argument("--name", dest="pack_name", default="")
+    p_app_cr.add_argument("--action-label", default="")
+
+    p_app_ex = app_sub.add_parser("export", help="하나 이상의 기능 팩을 .amispack.zip으로 묶어 내보내기")
+    p_app_ex.add_argument("pack_ids", nargs="+", help="내보낼 기능 팩 ID들")
+    p_app_ex.add_argument("-o", "--output", required=True, help="저장할 .amispack.zip 파일 경로")
+
+    p_app_im = app_sub.add_parser("import", help=".amispack.zip 기능 팩 검증 및 설치 (--approve 필수)")
+    p_app_im.add_argument("bundle", help="가져올 .amispack.zip 파일 경로")
+    p_app_im.add_argument("--conflict", default="overwrite", choices=["overwrite", "copy", "skip"])
+    p_app_im.add_argument("--approve", action="store_true", help="번들 내 Python 코드 설치 승인")
+
     return parser
 
 
@@ -596,7 +637,7 @@ def main(argv: Sequence[str]) -> int:
         if cmd == "bridge":
             bc = amis_rpa.BridgeClient()
             if args.action == "start":
-                _print_json({"ok": True, "state": bc.ensure_started(open_ui=not args.no_ui, port=args.port, ctl=ctl)})
+                _print_json({"ok": True, "state": bc.ensure_started(open_ui=not args.no_ui, port=args.port, ctl=ctl, show_if_running=not args.no_ui)})
             elif args.action == "stop":
                 _print_json({"ok": True, "stopped": bc.shutdown()})
             else:
@@ -658,6 +699,104 @@ def main(argv: Sequence[str]) -> int:
             )
             _print_json(out)
             return 0 if out.get("ok") else 1
+        if cmd == "app":
+            import amis_app
+            app_store = amis_app_pack.AppPackStore(store.root)
+            act = args.app_action
+            if act == "list":
+                _print_json({"ok": True, "packs": app_store.list_packs()})
+                return 0
+            if act == "status":
+                st = amis_app.check_existing_app(app_store.root)
+                _print_json({
+                    "ok": True,
+                    "running": st is not None,
+                    "state": st,
+                    "pack_count": len(app_store.list_packs()),
+                    "app_host": str(app_store.app_host_dir),
+                })
+                return 0
+            if act == "stop":
+                stopped = amis_app.focus_or_shutdown_existing("shutdown", app_store.root)
+                _print_json({"ok": True, "stopped": stopped})
+                return 0
+            if act == "install-shortcut":
+                res = amis_app_pack.install_desktop_shortcut(
+                    app_store.root,
+                    shortcut_name=args.name,
+                    run_as_admin=not args.no_admin,
+                    desktop_dir=args.desktop_dir or None,
+                )
+                _print_json(res)
+                return 0
+            if act == "validate":
+                tp = Path(args.target)
+                if tp.is_dir():
+                    rep = app_store.validate_pack_dir(tp)
+                else:
+                    rep = app_store.inspect_bundle(tp)
+                _print_json(rep)
+                return 0 if rep.get("ok") else 2
+            if act == "create-from-recipe":
+                pdir = app_store.create_pack_from_recipe(
+                    args.recipe,
+                    pack_id=args.pack_id or None,
+                    name=args.pack_name or None,
+                    action_label=args.action_label or None,
+                )
+                _print_json({"ok": True, "path": str(pdir), "pack": app_store.get_pack(pdir.name)})
+                return 0
+            if act == "export":
+                dest = app_store.export_packs(args.pack_ids, out_path=args.output)
+                _print_json({"ok": True, "output": str(dest), "pack_ids": list(args.pack_ids)})
+                return 0
+            if act == "import":
+                res = app_store.import_bundle(args.bundle, approve=args.approve, conflict=args.conflict)
+                _print_json(res)
+                return 0
+            if act == "start":
+                existing = amis_app.check_existing_app(app_store.root)
+                if existing is not None:
+                    if not args.no_ui:
+                        amis_app.focus_or_shutdown_existing("focus", app_store.root)
+                    _print_json({"ok": True, "already_running": True, "state": existing})
+                    return 0
+                host_dir = amis_app_pack.sync_app_host_runtime(app_store.root)
+                app_py = host_dir / "amis_app.py"
+                if args.foreground:
+                    rc = amis_app.main(
+                        (["--no-ui"] if args.no_ui else [])
+                        + (["--port", str(args.port)] if args.port else [])
+                        + (["--ctl", str(ctl)] if ctl else [])
+                    )
+                    return rc
+                launch_cmd = [sys.executable, str(app_py)]
+                if args.no_ui:
+                    launch_cmd.append("--no-ui")
+                if args.port:
+                    launch_cmd.extend(["--port", str(args.port)])
+                if ctl:
+                    launch_cmd.extend(["--ctl", str(ctl)])
+                flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+                env = dict(os.environ)
+                env["AMIS_RPA_LOCAL_DIR"] = str(app_store.root)
+                subprocess.Popen(
+                    launch_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                    env=env,
+                )
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    st = amis_app.check_existing_app(app_store.root)
+                    if st is not None:
+                        _print_json({"ok": True, "already_running": False, "state": st})
+                        return 0
+                    time.sleep(0.15)
+                raise amis_rpa.ProtocolError("AMIS Apps 호스트 시작 시간 초과", code="timeout", command="app")
 
     except amis_rpa.ApprovalRequiredError as exc:
         _print_json({

@@ -15,6 +15,7 @@
   let uiExpanded = false;
   let toastTimer = null;
   let activeTab = "capture"; // "capture" | "history"
+  let historyFilter = "all"; // "all" | "user_to_ai" | "ai_to_user"
   let historyEntries = [];
   let loadedHistoryVersion = -1;
   let inlineEditId = null;
@@ -237,22 +238,52 @@
     return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
   }
 
+  function formatOutcomeLabel(outcome) {
+    if (outcome === "answered") return { text: "응답", cls: "ok" };
+    if (outcome === "cancelled") return { text: "취소", cls: "warn" };
+    if (outcome === "timeout") return { text: "시간초과", cls: "warn" };
+    if (outcome === "emergency_stop") return { text: "긴급중지", cls: "warn" };
+    if (outcome === "superseded") return { text: "대체됨", cls: "warn" };
+    return null;
+  }
+
+  function formatAiQaCopyText(entry) {
+    const lines = [];
+    if (entry.question) lines.push(`[AI 질문] ${entry.question}`);
+    if (entry.selected_label) lines.push(`[내 선택] ${entry.selected_label}`);
+    if (entry.note) lines.push(`[추가 설명] ${entry.note}`);
+    if (!entry.selected_label && !entry.note && entry.outcome) lines.push(`[상태] ${entry.outcome}`);
+    return lines.join("\n");
+  }
+
   function renderHistoryList(entries) {
     const list = el("historyList");
     list.innerHTML = "";
+
+    el("histFilterAllBtn").classList.toggle("active", historyFilter === "all");
+    el("histFilterUserBtn").classList.toggle("active", historyFilter === "user_to_ai");
+    el("histFilterAiBtn").classList.toggle("active", historyFilter === "ai_to_user");
     el("clearHistoryBtn").classList.toggle("hidden", entries.length === 0);
 
-    if (entries.length === 0) {
+    const visibleEntries = entries.filter((e) => {
+      const dir = e.direction === "ai_to_user" ? "ai_to_user" : "user_to_ai";
+      return historyFilter === "all" || dir === historyFilter;
+    });
+
+    if (visibleEntries.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-box";
-      empty.textContent = "저장된 프롬프트 히스토리가 없습니다. 요소를 캡처해 '프롬프트 복사'를 누르면 여기에 기록됩니다.";
+      empty.textContent = entries.length === 0
+        ? "저장된 히스토리가 없습니다. 프롬프트 복사나 AI 질문 응답이 여기에 기록됩니다."
+        : "선택한 방향의 히스토리가 없습니다.";
       list.appendChild(empty);
       return;
     }
 
-    entries.forEach((entry) => {
+    visibleEntries.forEach((entry) => {
+      const isAi = entry.direction === "ai_to_user";
       const card = document.createElement("div");
-      card.className = "history-card";
+      card.className = isAi ? "history-card ai-card" : "history-card";
 
       const top = document.createElement("div");
       top.className = "history-top";
@@ -260,15 +291,29 @@
       const meta = document.createElement("div");
       meta.className = "history-meta";
 
-      const idSpan = document.createElement("span");
-      idSpan.className = "history-id";
-      idSpan.textContent = `#${entry.id || ""}`;
-      meta.appendChild(idSpan);
+      const dirBadge = document.createElement("span");
+      dirBadge.className = isAi ? "dir-badge ai" : "dir-badge user";
+      dirBadge.textContent = isAi ? "AI → 나" : "나 → AI";
+      meta.appendChild(dirBadge);
 
       const modeTag = document.createElement("span");
       modeTag.className = "history-mode-tag";
-      modeTag.textContent = entry.record_mode === "passthrough" ? "과정 전체" : "클릭 질문";
+      if (isAi && entry.prompt_mode === "choice") {
+        modeTag.textContent = "선택/승인";
+      } else {
+        modeTag.textContent = entry.record_mode === "passthrough" ? "과정 전체" : "클릭 질문";
+      }
       meta.appendChild(modeTag);
+
+      if (isAi && entry.outcome) {
+        const oc = formatOutcomeLabel(entry.outcome);
+        if (oc) {
+          const ocTag = document.createElement("span");
+          ocTag.className = `outcome-tag ${oc.cls}`;
+          ocTag.textContent = oc.text;
+          meta.appendChild(ocTag);
+        }
+      }
 
       if (entry.created_at) {
         const tm = document.createElement("span");
@@ -289,6 +334,20 @@
       });
       top.appendChild(del);
       card.appendChild(top);
+
+      if (isAi && entry.question) {
+        const qBox = document.createElement("div");
+        qBox.className = "history-question";
+        qBox.textContent = entry.question;
+        card.appendChild(qBox);
+      }
+
+      if (isAi && entry.selected_label) {
+        const ansPill = document.createElement("div");
+        ansPill.className = "history-answer-pill";
+        ansPill.textContent = `선택: ${entry.selected_label}`;
+        card.appendChild(ansPill);
+      }
 
       const clickItems = (entry.items || []).filter((it) => it.kind === "click");
       const keyItems = (entry.items || []).filter((it) => it.kind === "key");
@@ -311,53 +370,78 @@
         card.appendChild(refsWrap);
       }
 
-      const noteBox = document.createElement("div");
-      noteBox.className = entry.note ? "history-note" : "history-note empty";
-      noteBox.textContent = entry.note ? entry.note : "(추가 설명 없음)";
-      card.appendChild(noteBox);
+      if (!isAi || entry.note) {
+        const noteBox = document.createElement("div");
+        noteBox.className = entry.note ? "history-note" : "history-note empty";
+        noteBox.textContent = entry.note ? entry.note : "(추가 설명 없음)";
+        card.appendChild(noteBox);
+      }
 
       const actions = document.createElement("div");
       actions.className = "history-actions";
 
-      const loadBtn = document.createElement("button");
-      loadBtn.type = "button";
-      loadBtn.className = "btn btn-outline btn-xs";
-      loadBtn.textContent = "편집 불러오기";
-      loadBtn.addEventListener("click", async () => {
-        const res = await api("/api/history/load", "POST", { id: entry.id });
-        if (res && res.ok) {
-          el("noteInput").value = (res.entry && res.entry.note) || "";
-          inlineEditId = null;
-          activeTab = "capture";
-          if (res.state) render(res.state);
-          showToast("이전 프롬프트를 편집창으로 불러왔습니다");
-          el("noteInput").focus();
-        }
-      });
-      actions.appendChild(loadBtn);
+      const hasCaptureItems = clickItems.length > 0 || keyItems.length > 0;
+      if (!isAi || hasCaptureItems) {
+        const loadBtn = document.createElement("button");
+        loadBtn.type = "button";
+        loadBtn.className = "btn btn-outline btn-xs";
+        loadBtn.textContent = "편집 불러오기";
+        loadBtn.addEventListener("click", async () => {
+          const res = await api("/api/history/load", "POST", { id: entry.id });
+          if (res && res.ok) {
+            el("noteInput").value = (res.entry && res.entry.note) || "";
+            inlineEditId = null;
+            activeTab = "capture";
+            if (res.state) render(res.state);
+            showToast("이전 프롬프트를 편집창으로 불러왔습니다");
+            el("noteInput").focus();
+          }
+        });
+        actions.appendChild(loadBtn);
 
-      const editNoteBtn = document.createElement("button");
-      editNoteBtn.type = "button";
-      editNoteBtn.className = "btn btn-soft btn-xs";
-      editNoteBtn.textContent = inlineEditId === entry.id ? "편집 닫기" : "설명만 바꿔 복사";
-      editNoteBtn.addEventListener("click", () => {
-        inlineEditId = inlineEditId === entry.id ? null : entry.id;
-        renderHistoryList(historyEntries);
-      });
-      actions.appendChild(editNoteBtn);
+        const editNoteBtn = document.createElement("button");
+        editNoteBtn.type = "button";
+        editNoteBtn.className = "btn btn-soft btn-xs";
+        editNoteBtn.textContent = inlineEditId === entry.id ? "편집 닫기" : "설명만 바꿔 복사";
+        editNoteBtn.addEventListener("click", () => {
+          inlineEditId = inlineEditId === entry.id ? null : entry.id;
+          renderHistoryList(historyEntries);
+        });
+        actions.appendChild(editNoteBtn);
 
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "btn btn-primary btn-xs";
-      copyBtn.textContent = "그대로 복사";
-      copyBtn.addEventListener("click", async () => {
-        const res = await api("/api/history/reuse", "POST", { id: entry.id });
-        if (res && res.ok) {
-          await refreshHistory();
-          showToast(res.copied ? "프롬프트 복사 완료" : "프롬프트 저장 완료");
-        }
-      });
-      actions.appendChild(copyBtn);
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-primary btn-xs";
+        copyBtn.textContent = "그대로 복사";
+        copyBtn.addEventListener("click", async () => {
+          const res = await api("/api/history/reuse", "POST", { id: entry.id });
+          if (res && res.ok) {
+            await refreshHistory();
+            showToast(res.copied ? "프롬프트 복사 완료" : "프롬프트 저장 완료");
+          }
+        });
+        actions.appendChild(copyBtn);
+      } else {
+        const qaCopyBtn = document.createElement("button");
+        qaCopyBtn.type = "button";
+        qaCopyBtn.className = "btn btn-outline btn-xs";
+        qaCopyBtn.textContent = "질문/답변 복사";
+        qaCopyBtn.addEventListener("click", async () => {
+          const res = await api("/api/clipboard", "POST", { text: formatAiQaCopyText(entry) });
+          showToast(res && res.copied ? "질문/답변 클립보드 복사 완료" : "복사 실패");
+        });
+        actions.appendChild(qaCopyBtn);
+
+        const followBtn = document.createElement("button");
+        followBtn.type = "button";
+        followBtn.className = "btn btn-soft btn-xs";
+        followBtn.textContent = inlineEditId === entry.id ? "편집 닫기" : "후속 프롬프트로 복사";
+        followBtn.addEventListener("click", () => {
+          inlineEditId = inlineEditId === entry.id ? null : entry.id;
+          renderHistoryList(historyEntries);
+        });
+        actions.appendChild(followBtn);
+      }
 
       card.appendChild(actions);
 
@@ -368,7 +452,7 @@
         const ta = document.createElement("textarea");
         ta.className = "history-inline-textarea";
         ta.value = entry.note || "";
-        ta.placeholder = "수정할 추가 설명을 입력하세요";
+        ta.placeholder = isAi ? "AI에게 보낼 후속 설명을 입력하세요" : "수정할 추가 설명을 입력하세요";
 
         if (clickItems.length > 0) {
           const chipsWrap = document.createElement("div");
@@ -441,10 +525,6 @@
     el("cardDot").className = `status-dot ${info.cls}`;
     el("pillStatusText").textContent = info.text;
 
-    const badge = el("inboxBadge");
-    badge.textContent = String(st.inbox_count || 0);
-    badge.classList.toggle("hidden", !(st.inbox_count > 0));
-
     const histCount = Number(st.history_count || 0);
     const histBadge = el("historyCountBadge");
     histBadge.textContent = String(histCount);
@@ -454,7 +534,7 @@
     const isChoice = Boolean(prompt && prompt.mode === "choice");
     const isRecordMode = Boolean(!prompt || prompt.mode !== "choice");
 
-    if (prompt) {
+    if (prompt || st.recording) {
       activeTab = "capture";
       if (!uiExpanded) setExpanded(true);
     }
@@ -569,6 +649,19 @@
     inlineEditId = null;
     await api("/api/history/clear", "POST", {});
     await refreshHistory();
+  });
+
+  el("histFilterAllBtn").addEventListener("click", () => {
+    historyFilter = "all";
+    renderHistoryList(historyEntries);
+  });
+  el("histFilterUserBtn").addEventListener("click", () => {
+    historyFilter = "user_to_ai";
+    renderHistoryList(historyEntries);
+  });
+  el("histFilterAiBtn").addEventListener("click", () => {
+    historyFilter = "ai_to_user";
+    renderHistoryList(historyEntries);
   });
 
   el("toggleRecordBtn").addEventListener("click", () => {

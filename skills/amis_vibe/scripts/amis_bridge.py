@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import parse_qs, urlparse
 
 
@@ -137,8 +137,26 @@ def get_work_area() -> tuple[int, int, int, int]:
     return (0, 0, 1280, 720)
 
 
+def build_edge_app_args(edge_exe: str, url: str, profile_dir: Path, w: int, h: int, x: int, y: int) -> List[str]:
+    """Build Edge `--app` launch flags with component-update/background-networking disabled."""
+    return [
+        edge_exe,
+        f"--app={url}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-component-update",
+        "--disable-background-networking",
+        "--no-pings",
+        "--disable-sync",
+        "--disable-extensions",
+        f"--window-size={w},{h}",
+        f"--window-position={x},{y}",
+    ]
+
+
 class Win32ToolbarHost:
-    """Manages Edge App floating toolbar subprocess and Win32 TOPMOST positioning."""
+    """Manages Edge App floating toolbar subprocess, restore/hide, and auto-relaunch."""
 
     def __init__(self, local_dir: Path, title_marker: str, on_hwnd: Any = None) -> None:
         self.local_dir = local_dir
@@ -147,34 +165,68 @@ class Win32ToolbarHost:
         self.proc: Optional[subprocess.Popen[bytes]] = None
         self.hwnd: int = 0
         self.expanded: bool = False
+        self._url: str = ""
+        self._launch_cooldown_until: float = 0.0
+        self._watch_gen: int = 0
         self._stop = threading.Event()
         self._lock = threading.Lock()
+
+    def _target_bounds(self, expanded: bool) -> tuple[int, int, int, int]:
+        left, top, right, bottom = get_work_area()
+        if expanded:
+            w = min(460, max(340, right - left - 32))
+            h = min(640, max(420, bottom - top - 40))
+        else:
+            w, h = 320, 76
+        x = max(left, right - w - 16)
+        y = max(top, bottom - h - 16)
+        return (x, y, w, h)
 
     def start(self, url: str) -> bool:
         edge = find_edge_exe()
         if not edge:
             return False
-        _, _, right, bottom = get_work_area()
-        w, h = 320, 76
-        x = max(0, right - w - 16)
-        y = max(0, bottom - h - 16)
+        with self._lock:
+            self._url = url
+            self._stop.clear()
+            self._watch_gen += 1
+            gen = self._watch_gen
+            self._launch_cooldown_until = time.monotonic() + 3.5
+            x, y, w, h = self._target_bounds(self.expanded)
         profile = self.local_dir / "edge_profile"
         profile.mkdir(parents=True, exist_ok=True)
-        args = [
-            edge,
-            f"--app={url}",
-            f"--user-data-dir={profile}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--window-size={w},{h}",
-            f"--window-position={x},{y}",
-        ]
+        args = build_edge_app_args(edge, url, profile, w, h, x, y)
         creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(args, creationflags=creation)
-        threading.Thread(target=self._watch_hwnd, daemon=True).start()
+        threading.Thread(target=self._watch_hwnd, args=(gen,), daemon=True).start()
         return True
 
-    def _find_window_by_marker(self) -> int:
+    def _is_window_handle_alive(self, hwnd: int) -> bool:
+        if os.name != "nt" or not hwnd:
+            return False
+        return bool(ctypes.windll.user32.IsWindow(wintypes.HWND(hwnd)))
+
+    def _is_window_handle_visible(self, hwnd: int) -> bool:
+        if os.name != "nt" or not hwnd:
+            return False
+        return bool(ctypes.windll.user32.IsWindowVisible(wintypes.HWND(hwnd)))
+
+    def _is_window_handle_iconic(self, hwnd: int) -> bool:
+        if os.name != "nt" or not hwnd:
+            return False
+        return bool(ctypes.windll.user32.IsIconic(wintypes.HWND(hwnd)))
+
+    def _show_window(self, hwnd: int, cmd: int) -> None:
+        if os.name != "nt" or not hwnd:
+            return
+        ctypes.windll.user32.ShowWindow(wintypes.HWND(hwnd), int(cmd))
+
+    def _set_foreground(self, hwnd: int) -> None:
+        if os.name != "nt" or not hwnd:
+            return
+        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
+
+    def _find_window_by_marker(self, include_hidden: bool = False) -> int:
         if os.name != "nt":
             return 0
         user32 = ctypes.windll.user32
@@ -183,7 +235,7 @@ class Win32ToolbarHost:
 
         def _cb(hwnd: int, _lparam: int) -> bool:
             nonlocal found
-            if not user32.IsWindowVisible(hwnd):
+            if not include_hidden and not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
@@ -198,28 +250,54 @@ class Win32ToolbarHost:
         user32.EnumWindows(EnumProc(_cb), 0)
         return found
 
-    def _apply_bounds(self, hwnd: int, expanded: bool) -> None:
-        if os.name != "nt" or not hwnd:
+    def _resolve_live_hwnd(self) -> int:
+        with self._lock:
+            hwnd = self.hwnd
+        if hwnd and self._is_window_handle_alive(hwnd):
+            return hwnd
+        found = self._find_window_by_marker(include_hidden=True)
+        if found and self._is_window_handle_alive(found):
+            with self._lock:
+                self.hwnd = found
+            return found
+        if hwnd:
+            with self._lock:
+                if self.hwnd == hwnd:
+                    self.hwnd = 0
+        return 0
+
+    def is_window_alive(self) -> bool:
+        return bool(self._resolve_live_hwnd())
+
+    def is_window_visible(self) -> bool:
+        hwnd = self._resolve_live_hwnd()
+        if not hwnd:
+            return False
+        return self._is_window_handle_visible(hwnd) and not self._is_window_handle_iconic(hwnd)
+
+    def _apply_bounds(self, hwnd: int, expanded: bool, *, activate: bool = False) -> None:
+        if os.name != "nt" or not self._is_window_handle_alive(hwnd):
             return
-        left, top, right, bottom = get_work_area()
-        if expanded:
-            w = min(460, max(340, right - left - 32))
-            h = min(640, max(420, bottom - top - 40))
-        else:
-            w, h = 320, 76
-        x = max(left, right - w - 16)
-        y = max(top, bottom - h - 16)
+        if self._is_window_handle_iconic(hwnd):
+            return
+        x, y, w, h = self._target_bounds(expanded)
         HWND_TOPMOST = wintypes.HWND(-1)
         SWP_NOACTIVATE = 0x0010
         SWP_SHOWWINDOW = 0x0040
-        ctypes.windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        flags = SWP_SHOWWINDOW if activate else (SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        ctypes.windll.user32.SetWindowPos(wintypes.HWND(hwnd), HWND_TOPMOST, x, y, w, h, flags)
 
-    def _watch_hwnd(self) -> None:
+    def _watch_hwnd(self, gen: int = 0) -> None:
         deadline = time.monotonic() + 18.0
         while not self._stop.is_set() and time.monotonic() < deadline:
+            with self._lock:
+                if gen and gen != self._watch_gen:
+                    return
             hwnd = self._find_window_by_marker()
             if hwnd:
                 with self._lock:
+                    if gen and gen != self._watch_gen:
+                        return
                     self.hwnd = hwnd
                     exp = self.expanded
                 self._apply_bounds(hwnd, exp)
@@ -230,25 +308,79 @@ class Win32ToolbarHost:
 
     def resize(self, expanded: bool) -> None:
         with self._lock:
-            self.expanded = expanded
-            hwnd = self.hwnd
+            self.expanded = bool(expanded)
+            prev_hwnd = self.hwnd
+        hwnd = self._resolve_live_hwnd()
         if not hwnd:
-            hwnd = self._find_window_by_marker()
-            if hwnd:
-                with self._lock:
-                    self.hwnd = hwnd
-                if self.on_hwnd:
-                    self.on_hwnd(hwnd)
+            if prev_hwnd and self.on_hwnd:
+                self.on_hwnd(0)
+            return
+        if hwnd != prev_hwnd and self.on_hwnd:
+            self.on_hwnd(hwnd)
+        if self._is_window_handle_visible(hwnd) and not self._is_window_handle_iconic(hwnd):
+            self._apply_bounds(hwnd, self.expanded)
+
+    def ensure_visible(self, *, expanded: Optional[bool] = None, activate: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            if expanded is not None:
+                self.expanded = bool(expanded)
+            exp = self.expanded
+            prev_hwnd = self.hwnd
+            url = self._url
+            cooldown = self._launch_cooldown_until
+            on_hwnd = self.on_hwnd
+
+        hwnd = self._resolve_live_hwnd()
         if hwnd:
-            self._apply_bounds(hwnd, expanded)
+            if self._is_window_handle_iconic(hwnd):
+                self._show_window(hwnd, 9)  # SW_RESTORE
+            elif not self._is_window_handle_visible(hwnd):
+                self._show_window(hwnd, 5 if activate else 4)  # SW_SHOW / SW_SHOWNOACTIVATE
+            self._apply_bounds(hwnd, exp, activate=activate)
+            if activate:
+                self._set_foreground(hwnd)
+            if hwnd != prev_hwnd and on_hwnd:
+                on_hwnd(hwnd)
+            return {"action": "shown", "hwnd": hwnd}
+
+        if prev_hwnd and on_hwnd:
+            on_hwnd(0)
+        if time.monotonic() < cooldown:
+            return {"action": "launching", "hwnd": 0}
+        if url:
+            with self._lock:
+                if expanded is None:
+                    self.expanded = False
+                self._launch_cooldown_until = time.monotonic() + 3.5
+            started = self.start(url)
+            if not started:
+                with self._lock:
+                    self._launch_cooldown_until = 0.0
+            return {"action": "relaunched" if started else "launch_failed", "hwnd": 0}
+        return {"action": "no_url", "hwnd": 0}
+
+    def hide(self) -> bool:
+        hwnd = self._resolve_live_hwnd()
+        if hwnd and self._is_window_handle_visible(hwnd):
+            self._show_window(hwnd, 0)  # SW_HIDE
+            return True
+        return False
+
+    def toggle(self) -> Dict[str, Any]:
+        if self.is_window_visible():
+            self.hide()
+            return {"action": "hidden", "hwnd": self.hwnd}
+        return self.ensure_visible(activate=True)
 
     def close(self) -> None:
         self._stop.set()
-        hwnd = self.hwnd
-        if os.name == "nt" and hwnd:
+        with self._lock:
+            hwnd = self.hwnd
+            self.hwnd = 0
+        if os.name == "nt" and self._is_window_handle_alive(hwnd):
             try:
                 WM_CLOSE = 0x0010
-                ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                ctypes.windll.user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
             except Exception:
                 pass
         if self.proc is not None and self.proc.poll() is None:
@@ -259,6 +391,413 @@ class Win32ToolbarHost:
                     self.proc.terminate()
                 except Exception:
                     pass
+
+
+def _build_tray_icon_bgra(size: int = 16) -> bytes:
+    """Build a crisp 32-bit BGRA rounded-badge icon with a white 'A' for the Windows System Tray."""
+    buf = bytearray(size * size * 4)
+    # 5x7 pixel bitmap for 'A'
+    glyph = [
+        "01110",
+        "10001",
+        "10001",
+        "11111",
+        "10001",
+        "10001",
+        "10001",
+    ]
+    gx0 = (size - 5) // 2
+    gy0 = (size - 7) // 2
+    for y in range(size):
+        for x in range(size):
+            idx = (y * size + x) * 4
+            corner = (x in (0, size - 1) and y in (0, size - 1))
+            if corner:
+                continue
+            in_glyph = False
+            if gx0 <= x < gx0 + 5 and gy0 <= y < gy0 + 7:
+                in_glyph = glyph[y - gy0][x - gx0] == "1"
+            if in_glyph:
+                # White (BGRA)
+                buf[idx : idx + 4] = bytes((255, 255, 255, 255))
+            else:
+                # Subtle border on outer edge, vibrant blue fill inside (#2563eb / #1d4ed8)
+                is_border = x == 0 or x == size - 1 or y == 0 or y == size - 1
+                if is_border:
+                    buf[idx : idx + 4] = bytes((216, 78, 29, 255))
+                else:
+                    buf[idx : idx + 4] = bytes((235, 99, 37, 255))
+    return bytes(buf)
+
+
+class _WinGUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uTimeoutOrVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _WinGUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class _ICONINFO(ctypes.Structure):
+    _fields_ = [
+        ("fIcon", wintypes.BOOL),
+        ("xHotspot", wintypes.DWORD),
+        ("yHotspot", wintypes.DWORD),
+        ("hbmMask", wintypes.HBITMAP),
+        ("hbmColor", wintypes.HBITMAP),
+    ]
+
+
+class Win32TrayIcon:
+    """Windows System Tray icon (pure ctypes Shell_NotifyIconW) keeping the bridge accessible."""
+
+    WM_TRAYICON = 0x8001
+    CMD_TOGGLE = 1001
+    CMD_PICK = 1002
+    CMD_STOP = 1003
+    CMD_QUIT = 1004
+
+    def __init__(
+        self,
+        *,
+        is_visible: Callable[[], bool],
+        on_toggle: Callable[[], Any],
+        on_start_pick: Callable[[], Any],
+        on_emergency_stop: Callable[[], Any],
+        on_quit: Callable[[], Any],
+        tooltip: str = "AMIS Vibe 미들웨어 (대기중)",
+    ) -> None:
+        self._is_visible = is_visible
+        self._on_toggle = on_toggle
+        self._on_start_pick = on_start_pick
+        self._on_emergency_stop = on_emergency_stop
+        self._on_quit = on_quit
+        self._tooltip = tooltip[:120]
+        self._hwnd: int = 0
+        self._custom_hicon: int = 0
+        self._hicon: int = 0
+        self._class_name = f"AmisVibeTray_{os.getpid()}_{id(self)}"
+        self._hinstance = 0
+        self._taskbar_created_msg = 0
+        self._wndproc_ref: Any = None
+        self._ready = threading.Event()
+        self._closed = threading.Event()
+        self._nid_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> bool:
+        if os.name != "nt":
+            return False
+        self._thread = threading.Thread(target=self._run_loop, name="AmisTrayThread", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=3.0)
+        return bool(self._hwnd)
+
+    def _dispatch_async(self, fn: Callable[[], Any]) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _create_icon(self, user32: Any, gdi32: Any) -> int:
+        size = 16
+        try:
+            bgra = _build_tray_icon_bgra(size)
+            mask = bytes(((size + 15) // 16) * 2 * size)
+            hcolor = gdi32.CreateBitmap(size, size, 1, 32, bgra)
+            hmask = gdi32.CreateBitmap(size, size, 1, 1, mask)
+            if hcolor and hmask:
+                ii = _ICONINFO(True, 0, 0, hmask, hcolor)
+                hicon = user32.CreateIconIndirect(ctypes.byref(ii))
+                gdi32.DeleteObject(hcolor)
+                gdi32.DeleteObject(hmask)
+                if hicon:
+                    self._custom_hicon = int(hicon)
+                    return int(hicon)
+            if hcolor:
+                gdi32.DeleteObject(hcolor)
+            if hmask:
+                gdi32.DeleteObject(hmask)
+        except Exception:
+            pass
+        IDI_APPLICATION = wintypes.LPCWSTR(32512)
+        return int(user32.LoadIconW(None, IDI_APPLICATION) or 0)
+
+    def _add_notify_icon(self, shell32: Any, hwnd: int) -> None:
+        NIM_ADD = 0x00000000
+        NIF_MESSAGE = 0x00000001
+        NIF_ICON = 0x00000002
+        NIF_TIP = 0x00000004
+        with self._nid_lock:
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = wintypes.HWND(hwnd)
+            nid.uID = 1
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+            nid.uCallbackMessage = self.WM_TRAYICON
+            nid.hIcon = wintypes.HICON(self._hicon)
+            nid.szTip = self._tooltip[:120]
+            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+
+    def _remove_notify_icon(self, shell32: Any, hwnd: int) -> None:
+        NIM_DELETE = 0x00000002
+        with self._nid_lock:
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = wintypes.HWND(hwnd)
+            nid.uID = 1
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+
+    def set_tooltip(self, text: str) -> None:
+        tip = str(text or "AMIS Vibe 미들웨어")[:120]
+        with self._nid_lock:
+            if tip == self._tooltip:
+                return
+            self._tooltip = tip
+            hwnd = self._hwnd
+            if os.name != "nt" or not hwnd or self._closed.is_set():
+                return
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+            shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+            NIF_TIP = 0x00000004
+            NIM_MODIFY = 0x00000001
+            nid = _NOTIFYICONDATAW()
+            nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+            nid.hWnd = wintypes.HWND(hwnd)
+            nid.uID = 1
+            nid.uFlags = NIF_TIP
+            nid.szTip = tip
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def _show_context_menu(self, user32: Any, hwnd: int) -> None:
+        MF_STRING = 0x00000000
+        MF_SEPARATOR = 0x00000800
+        TPM_RIGHTBUTTON = 0x0002
+        TPM_RETURNCMD = 0x0100
+        TPM_NONOTIFY = 0x0080
+        WM_NULL = 0x0000
+        hmenu = user32.CreatePopupMenu()
+        if not hmenu:
+            return
+        try:
+            vis = False
+            try:
+                vis = bool(self._is_visible())
+            except Exception:
+                vis = False
+            user32.AppendMenuW(hmenu, MF_STRING, self.CMD_TOGGLE, "툴바 숨기기" if vis else "툴바 열기")
+            user32.AppendMenuW(hmenu, MF_STRING, self.CMD_PICK, "요소 찍기 시작")
+            user32.AppendMenuW(hmenu, MF_STRING, self.CMD_STOP, "■ 긴급중지")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            user32.AppendMenuW(hmenu, MF_STRING, self.CMD_QUIT, "미들웨어 완전 종료")
+
+            pt = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            user32.SetForegroundWindow(wintypes.HWND(hwnd))
+            cmd = int(
+                user32.TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    0,
+                    wintypes.HWND(hwnd),
+                    None,
+                )
+            )
+            user32.PostMessageW(wintypes.HWND(hwnd), WM_NULL, 0, 0)
+        finally:
+            user32.DestroyMenu(hmenu)
+
+        if cmd == self.CMD_TOGGLE:
+            self._dispatch_async(self._on_toggle)
+        elif cmd == self.CMD_PICK:
+            self._dispatch_async(self._on_start_pick)
+        elif cmd == self.CMD_STOP:
+            self._dispatch_async(self._on_emergency_stop)
+        elif cmd == self.CMD_QUIT:
+            self._dispatch_async(self._on_quit)
+
+    def _run_loop(self) -> None:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        LRESULT = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = wintypes.UINT
+        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+        user32.LoadIconW.restype = wintypes.HICON
+        user32.CreateIconIndirect.argtypes = [ctypes.POINTER(_ICONINFO)]
+        user32.CreateIconIndirect.restype = wintypes.HICON
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+        user32.CreatePopupMenu.argtypes = []
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.DestroyMenu.restype = wintypes.BOOL
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+        user32.GetCursorPos.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+        ]
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        gdi32.CreateBitmap.argtypes = [ctypes.c_int, ctypes.c_int, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+        gdi32.CreateBitmap.restype = wintypes.HBITMAP
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+        shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
+        WM_DESTROY = 0x0002
+        WM_CLOSE = 0x0010
+        WM_LBUTTONUP = 0x0202
+        WM_RBUTTONUP = 0x0205
+        WM_CONTEXTMENU = 0x007B
+
+        self._hinstance = kernel32.GetModuleHandleW(None)
+        self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+        self._hicon = self._create_icon(user32, gdi32)
+
+        def _wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == self.WM_TRAYICON:
+                ev = int(lparam) & 0xFFFF
+                if ev == WM_LBUTTONUP:
+                    self._dispatch_async(self._on_toggle)
+                    return 0
+                if ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+                    self._show_context_menu(user32, int(hwnd))
+                    return 0
+            elif self._taskbar_created_msg and msg == self._taskbar_created_msg:
+                self._add_notify_icon(shell32, int(hwnd))
+                return 0
+            elif msg == WM_CLOSE:
+                user32.DestroyWindow(wintypes.HWND(hwnd))
+                return 0
+            elif msg == WM_DESTROY:
+                self._remove_notify_icon(shell32, int(hwnd))
+                if self._custom_hicon:
+                    user32.DestroyIcon(wintypes.HICON(self._custom_hicon))
+                    self._custom_hicon = 0
+                user32.PostQuitMessage(0)
+                return 0
+            return int(user32.DefWindowProcW(hwnd, msg, wparam, lparam))
+
+        self._wndproc_ref = WNDPROC(_wnd_proc)
+        wc = _WNDCLASSW()
+        wc.lpfnWndProc = ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value
+        wc.hInstance = self._hinstance
+        wc.lpszClassName = self._class_name
+        atom = user32.RegisterClassW(ctypes.byref(wc))
+        if not atom:
+            self._ready.set()
+            return
+
+        WS_OVERLAPPED = 0x00000000
+        hwnd = user32.CreateWindowExW(
+            0, self._class_name, "AMIS Vibe Tray", WS_OVERLAPPED,
+            0, 0, 0, 0, None, None, self._hinstance, None,
+        )
+        if not hwnd:
+            user32.UnregisterClassW(self._class_name, self._hinstance)
+            self._ready.set()
+            return
+
+        self._hwnd = int(hwnd)
+        self._add_notify_icon(shell32, int(hwnd))
+        self._ready.set()
+
+        msg_struct = wintypes.MSG()
+        while not self._closed.is_set():
+            ret = user32.GetMessageW(ctypes.byref(msg_struct), None, 0, 0)
+            if ret <= 0:
+                break
+            user32.TranslateMessage(ctypes.byref(msg_struct))
+            user32.DispatchMessageW(ctypes.byref(msg_struct))
+
+        self._remove_notify_icon(shell32, int(hwnd))
+        if self._custom_hicon:
+            user32.DestroyIcon(wintypes.HICON(self._custom_hicon))
+            self._custom_hicon = 0
+        self._hwnd = 0
+        user32.UnregisterClassW(self._class_name, self._hinstance)
+
+    def close(self) -> None:
+        self._closed.set()
+        hwnd = self._hwnd
+        if os.name == "nt" and hwnd:
+            try:
+                WM_CLOSE = 0x0010
+                ctypes.windll.user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
 
 
 def _terminate_pid(pid: int) -> None:
@@ -290,6 +829,7 @@ class BridgeState:
     """Thread-safe state machine coordinating prompts, recording, highlights, inbox, history, and jobs."""
 
     MAX_HISTORY = 50
+    MAX_INBOX = 50
 
     def __init__(
         self,
@@ -324,11 +864,26 @@ class BridgeState:
         self._jobs: Dict[int, Dict[str, Any]] = {}
         self._sse_clients: List[queue.Queue] = []
         self._ui_host: Optional[Win32ToolbarHost] = None
+        self._tray_icon: Optional[Win32TrayIcon] = None
         self.port: int = 0
         self.url: str = ""
 
     def attach_ui_host(self, host: Win32ToolbarHost) -> None:
         self._ui_host = host
+
+    def attach_tray_icon(self, tray: Optional[Win32TrayIcon]) -> None:
+        self._tray_icon = tray
+
+    def show_ui(self, *, expanded: Optional[bool] = None, activate: bool = True) -> Dict[str, Any]:
+        if not self._ui_host:
+            return {"ok": True, "action": "headless", "hwnd": 0}
+        res = self._ui_host.ensure_visible(expanded=expanded, activate=activate)
+        return {"ok": True, **res}
+
+    def hide_ui(self) -> bool:
+        if not self._ui_host:
+            return False
+        return bool(self._ui_host.hide())
 
     def set_toolbar_hwnd(self, hwnd: int) -> None:
         with self.lock:
@@ -376,8 +931,9 @@ class BridgeState:
 
     def _save_inbox(self, entries: List[Dict[str, Any]]) -> None:
         self.local_dir.mkdir(parents=True, exist_ok=True)
+        capped = entries[-self.MAX_INBOX :] if len(entries) > self.MAX_INBOX else entries
         self.inbox_file.write_text(
-            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n",
+            json.dumps({"version": 1, "entries": capped}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -410,16 +966,29 @@ class BridgeState:
 
     def _record_history_entry(self, entry: Mapping[str, Any]) -> None:
         items_copy = json.loads(json.dumps(list(entry.get("items", []))))
-        rec = {
+        direction = "ai_to_user" if entry.get("direction") == "ai_to_user" else "user_to_ai"
+        rec: Dict[str, Any] = {
             "id": str(entry.get("id") or secrets.token_hex(4)),
             "created_at": str(entry.get("created_at") or now_iso()),
+            "direction": direction,
             "record_mode": "passthrough" if entry.get("record_mode") == "passthrough" else "block",
+            "prompt_mode": str(entry.get("prompt_mode") or ""),
+            "question": str(entry.get("question") or ""),
+            "options": json.loads(json.dumps(list(entry.get("options") or []))),
+            "outcome": str(entry.get("outcome") or ""),
+            "selected_id": str(entry.get("selected_id") or ""),
+            "selected_label": str(entry.get("selected_label") or ""),
             "items": items_copy,
             "note": str(entry.get("note") or ""),
             "summary": str(entry.get("summary") or ""),
         }
         if not rec["summary"]:
-            rec["summary"] = self._build_prompt_summary(rec["id"], rec["items"], rec["note"])
+            if direction == "ai_to_user":
+                ans = rec["selected_label"] or rec["note"] or rec["outcome"]
+                q_short = rec["question"].replace("\n", " ").strip()[:60]
+                rec["summary"] = f"[AI 질문 {rec['id']}] {q_short} → {ans}".strip()
+            else:
+                rec["summary"] = self._build_prompt_summary(rec["id"], rec["items"], rec["note"])
         with self.lock:
             hist = self._load_history()
             hist.insert(0, rec)
@@ -454,6 +1023,8 @@ class BridgeState:
                 "history_count": len(hist_entries),
                 "history_version": self.history_version,
                 "toolbar_hwnd": self.toolbar_hwnd,
+                "ui_attached": self._ui_host is not None,
+                "ui_visible": self._ui_host.is_window_visible() if self._ui_host else False,
                 "pid": os.getpid(),
             }
 
@@ -467,8 +1038,31 @@ class BridgeState:
         with self.lock:
             self._sse_clients = [c for c in self._sse_clients if c is not q]
 
+    @staticmethod
+    def _format_tray_tooltip(st: Mapping[str, Any]) -> str:
+        if st.get("recording"):
+            items = st.get("items") or []
+            return f"AMIS Vibe · 녹화중 ({len(items)})"
+        if st.get("prompt"):
+            return "AMIS Vibe · 질문 도착"
+        status = st.get("status")
+        if status == "working":
+            return "AMIS Vibe · 작업중"
+        if status == "stopped":
+            return "AMIS Vibe · 중지됨"
+        return "AMIS Vibe · 대기중"
+
     def broadcast(self, event_obj: Optional[Dict[str, Any]] = None) -> None:
-        msg = event_obj if event_obj is not None else {"type": "state", "state": self.snapshot()}
+        if event_obj is None:
+            snap = self.snapshot()
+            msg = {"type": "state", "state": snap}
+            if self._tray_icon is not None:
+                try:
+                    self._tray_icon.set_tooltip(self._format_tray_tooltip(snap))
+                except Exception:
+                    pass
+        else:
+            msg = event_obj
         with self.lock:
             clients = list(self._sse_clients)
         for q in clients:
@@ -764,7 +1358,7 @@ class BridgeState:
             self.start_recording(mode=default_record_mode, capture_keys=capture_keys)
 
         if self._ui_host:
-            self._ui_host.resize(True)
+            self._ui_host.ensure_visible(expanded=True, activate=False)
         self.broadcast()
 
         finished = ev.wait(timeout=max(1.0, timeout_sec))
@@ -775,16 +1369,17 @@ class BridgeState:
             self._ui_host.resize(False)
 
         with self.lock:
+            final_mode = str(prompt.get("mode") or mode)
+            final_rec_mode = self.record_mode
             if self.active_prompt is prompt:
                 self.active_prompt = None
             if not self.recording:
                 self.status = "idle"
             resp = prompt["response"]
             self.items.clear()
-        self.broadcast()
 
         if not finished or resp is None:
-            return {
+            final_resp: Dict[str, Any] = {
                 "ok": False,
                 "cancelled": True,
                 "reason": "timeout",
@@ -793,7 +1388,36 @@ class BridgeState:
                 "items": [],
                 "note": "",
             }
-        return resp
+            outcome = "timeout"
+        else:
+            final_resp = resp
+            if final_resp.get("ok"):
+                outcome = "answered"
+            else:
+                r_code = str(final_resp.get("reason") or "cancelled")
+                outcome = "cancelled" if r_code == "user_cancelled" else r_code
+
+        opts_summary = [
+            {"id": str(o.get("id", "")), "label": str(o.get("label", "")), "color": str(o.get("color", ""))}
+            for o in options
+            if isinstance(o, Mapping)
+        ]
+        self._record_history_entry({
+            "id": str(prompt["id"])[:8],
+            "created_at": now_iso(),
+            "direction": "ai_to_user",
+            "record_mode": final_rec_mode,
+            "prompt_mode": final_mode,
+            "question": question,
+            "options": opts_summary,
+            "outcome": outcome,
+            "selected_id": str(final_resp.get("selected_id") or ""),
+            "selected_label": str(final_resp.get("selected_label") or ""),
+            "items": list(final_resp.get("items") or []),
+            "note": str(final_resp.get("note") or ""),
+        })
+        self.broadcast()
+        return final_resp
 
     def switch_prompt_to_pick(self) -> Dict[str, Any]:
         with self.lock:
@@ -836,16 +1460,6 @@ class BridgeState:
                     "items": items_copy,
                     "note": note,
                 }
-                if items_copy or note:
-                    entry_id = secrets.token_hex(4)
-                    self._record_history_entry({
-                        "id": entry_id,
-                        "created_at": now_iso(),
-                        "record_mode": rec_mode,
-                        "items": items_copy,
-                        "note": note,
-                        "summary": self._build_prompt_summary(entry_id, items_copy, note),
-                    })
             with self.lock:
                 prompt["response"] = resp
                 prompt["event"].set()
@@ -860,6 +1474,7 @@ class BridgeState:
         entry = {
             "id": entry_id,
             "created_at": now_iso(),
+            "direction": "user_to_ai",
             "record_mode": rec_mode,
             "items": items_copy,
             "note": note,
@@ -973,9 +1588,12 @@ class BridgeState:
         self.broadcast()
         return n
 
-    def history_list(self) -> List[Dict[str, Any]]:
+    def history_list(self, direction: Optional[str] = None) -> List[Dict[str, Any]]:
         with self.lock:
-            return self._load_history()
+            entries = self._load_history()
+        if direction in ("user_to_ai", "ai_to_user"):
+            return [e for e in entries if e.get("direction", "user_to_ai") == direction]
+        return entries
 
     def history_load(self, entry_id: str) -> Dict[str, Any]:
         self._stop_record_proc()
@@ -1008,6 +1626,7 @@ class BridgeState:
             new_entry = {
                 "id": new_id,
                 "created_at": now_iso(),
+                "direction": "user_to_ai",
                 "record_mode": rec_mode,
                 "items": items_copy,
                 "note": new_note,
@@ -1127,7 +1746,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "count": len(entries), "entries": entries})
             return
         if path == "/api/history":
-            entries = self.state.history_list()
+            direction = (qp.get("direction") or [""])[0] or None
+            entries = self.state.history_list(direction=direction)
             self._send_json({"ok": True, "count": len(entries), "entries": entries})
             return
         if path == "/api/events":
@@ -1223,10 +1843,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(st.history_delete(str(body.get("id") or "")))
         elif path == "/api/history/clear":
             self._send_json({"ok": True, "cleared": st.history_clear()})
+        elif path == "/api/clipboard":
+            copied = copy_text_to_clipboard(str(body.get("text") or ""))
+            self._send_json({"ok": True, "copied": copied})
         elif path == "/api/ui/resize":
             if st._ui_host:
                 st._ui_host.resize(bool(body.get("expanded", False)))
             self._send_json({"ok": True})
+        elif path == "/api/ui/show":
+            exp_arg = body["expanded"] if "expanded" in body and body["expanded"] is not None else None
+            res = st.show_ui(
+                expanded=bool(exp_arg) if exp_arg is not None else None,
+                activate=bool(body.get("activate", True)),
+            )
+            self._send_json(res)
+        elif path == "/api/ui/hide":
+            self._send_json({"ok": True, "hidden": st.hide_ui()})
         elif path == "/api/shutdown":
             self._send_json({"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()  # type: ignore[attr-defined]
@@ -1252,10 +1884,28 @@ def run_bridge(
     state.url = f"http://127.0.0.1:{actual_port}/?token={token}"
 
     ui_host: Optional[Win32ToolbarHost] = None
+    tray_icon: Optional[Win32TrayIcon] = None
     if open_ui:
         ui_host = Win32ToolbarHost(root, title_marker, on_hwnd=state.set_toolbar_hwnd)
         state.attach_ui_host(ui_host)
         ui_host.start(state.url)
+        if os.name == "nt":
+            def _tray_start_pick() -> None:
+                state.start_recording()
+                if ui_host is not None:
+                    ui_host.ensure_visible(expanded=True, activate=True)
+
+            tray_icon = Win32TrayIcon(
+                is_visible=ui_host.is_window_visible,
+                on_toggle=ui_host.toggle,
+                on_start_pick=_tray_start_pick,
+                on_emergency_stop=state.emergency_stop,
+                on_quit=server.shutdown,
+            )
+            if tray_icon.start():
+                state.attach_tray_icon(tray_icon)
+            else:
+                tray_icon = None
 
     state.write_bridge_file()
     try:
@@ -1265,6 +1915,9 @@ def run_bridge(
         state._stop_record_proc()
         if state.active_prompt is not None:
             state.cancel()
+        if tray_icon is not None:
+            state.attach_tray_icon(None)
+            tray_icon.close()
         if ui_host is not None:
             ui_host.close()
         server.server_close()

@@ -100,6 +100,7 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
 - **임시 Ref → 영구 `Locator` 승격 및 읽기 전용 레시피**: 탐색 중 확정된 Ref는 `python "<skill_dir>/scripts/amis_rpa.py" locators promote @sXXXX:eN --verify --save <SCREEN> <NAME>`로 `aPanelControl*`/`데이터 패널` 앵커 기반 영구 `Locator`로 승격·저장하세요. 읽기 전용 레시피는 `RecipeStore.save_recipe(..., read_only=True)`로 저장해 다음 세션부터 `amis_rpa.py run <name>`으로 재사용합니다.
 - **상태 변경 레시피**: 클릭·입력·선택 등이 포함된 스크립트는 `def run(amis, **params)` + `def post_check(amis, result, **params)` 계약과 `side_effects`를 명시해 사용자 확인 후 `read_only=False`로 저장하고, `recipes validate` + `run --dry-run`으로 검증합니다. 제작/검증 전체 절차는 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 - **PHI 파라미터화 필수**: 저장하는 모든 레시피에서 환자번호·날짜·코드 등 입력값은 반드시 함수 인자나 `--arg` 파라미터로 분리하세요(`RecipeStore.save_recipe`가 하드코딩된 숫자/주민번호 패턴을 자동 차단합니다).
+- **재사용 데스크톱 앱 팩 (`AMIS Apps`)**: 사용자가 원하는 기능을 재사용 가능한 UI로 만들어 달라고 하면 [app-design-guide.md](./references/app-design-guide.md)에 따라 `~/.amis_rpa/local/apps/<pack_id>/` 기능 팩(`manifest.json` + `recipe.py`)을 생성하세요. 핵심 입력은 0~2개로 최소화하고, 기간·기본값은 `settings` 서랍에 분리합니다. 동료 공유는 `.amispack.zip` 묶음 내보내기/가져오기(`amis_rpa.py app export|import`)로 처리하며, `amis_rpa.py app install-shortcut`으로 `~/.amis_rpa/local/app_host/` 실행 파일과 바탕화면 바로가기를 설치할 수 있습니다.
 
 ---
 
@@ -113,4 +114,5 @@ python "<skill_dir>/scripts/amis_rpa.py" windows
 | [cli-and-python-api.md](./references/cli-and-python-api.md) | `amis_ctl.exe` 전체 명령·JSON 스키마·오류 코드·`AmisSession`·`Locator`·`Table` API |
 | [local-recipes.md](./references/local-recipes.md) | `~/.amis_rpa/local/` 경로·레시피 캐시 구조, 자동/승인 저장 규칙, 허용 범위 확장 |
 | [recipe-harness.md](./references/recipe-harness.md) | 도메인 레시피(`def run`/`def post_check`) 제작·검증·CLI 승격 5단계 SOP |
+| [app-design-guide.md](./references/app-design-guide.md) | `AMIS Apps` 기능 팩(`manifest.json`) UX 원칙·최소 입력 설계·`.amispack.zip` 번들 공유·바탕화면 바로가기 |
 | [amis-macro-interop.md](./references/amis-macro-interop.md) | 기존 GUI 에디터로 만든 매크로(`.json`)를 `AmisMacro.exe --run`으로 호출하는 방법 |

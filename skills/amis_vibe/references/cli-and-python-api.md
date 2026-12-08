@@ -101,6 +101,10 @@
   - `python amis_rpa.py recipes list [--screen-code CODE] [--read-only]`
   - `python amis_rpa.py recipes describe <NAME>` / `validate <NAME_OR_PATH> [--read-only|--write]`
   - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--args-stdin] [--dry-run] [--approve]` (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
+- 데스크톱 앱 호스트 & 기능 팩 (`.amispack.zip`):
+  - `python amis_rpa.py app start|stop|status`
+  - `python amis_rpa.py app install-shortcut [--name "AMIS Apps"] [--no-admin]`
+  - `python amis_rpa.py app list|validate <TARGET>|create-from-recipe <RECIPE>|export <IDS...> -o <OUT>|import <ZIP> [--conflict overwrite|copy|skip] [--approve]`
 - Python API:
   - `Locator.screen(code).panel(name).depth(d, control_type=..., name=...).accessible(...)`
   - `with AmisSession(raw_values=False) as amis:` (`surfaces()`, `resolve_ref()`, `read_screen_tables()`, `tree(..., save_snapshot=True)` 및 모든 조작 메서드에 `@sXXXX:eN` 직접 전달 가능)

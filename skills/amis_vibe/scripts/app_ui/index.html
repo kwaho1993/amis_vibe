@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>__TITLE__</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="top-left">
+        <span class="app-logo">AMIS Apps</span>
+        <span id="amisStatusPill" class="status-pill warn">상태 확인중...</span>
+        <button id="elevateBtn" class="btn btn-soft btn-xs hidden" type="button">관리자 재시작</button>
+      </div>
+      <div class="top-right">
+        <button id="refreshBtn" class="btn btn-outline btn-xs" type="button">새로고침</button>
+        <button id="stopBtn" class="btn btn-emergency btn-xs" type="button">■ 긴급중지</button>
+      </div>
+    </header>
+
+    <div id="toastBar" class="toast hidden"></div>
+
+    <div class="main-grid">
+      <!-- Sidebar: Installed Feature Packs -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-head">
+          <input id="packSearch" class="search-input" type="search" placeholder="기능 검색..." />
+          <div class="sidebar-tools">
+            <button id="importBtn" class="btn btn-soft btn-xs" type="button">+ 가져오기</button>
+            <button id="exportModeBtn" class="btn btn-outline btn-xs" type="button">내보내기</button>
+          </div>
+          <input id="importFileInput" type="file" accept=".zip,.amispack.zip" class="hidden" />
+        </div>
+
+        <div id="exportBar" class="export-bar hidden">
+          <span id="exportCount" class="export-count">0개 선택</span>
+          <div class="export-btns">
+            <button id="exportCancelBtn" class="btn btn-outline btn-xs" type="button">취소</button>
+            <button id="exportDownloadBtn" class="btn btn-primary btn-xs" type="button">파일 저장</button>
+          </div>
+        </div>
+
+        <div id="packList" class="pack-list"></div>
+        <div class="drop-hint">`.amispack.zip` 파일을 여기에 끌어다 놓아 설치할 수 있습니다.</div>
+      </aside>
+
+      <!-- Workspace: Selected Pack Form, Settings & Results -->
+      <main class="workspace">
+        <div id="emptyWorkspace" class="empty-state">
+          <h2>설치된 기능 팩이 없습니다</h2>
+          <p>에이전트 채팅으로 <em>"이 기능을 앱으로 추가해줘"</em>라고 요청하거나<br />동료가 보낸 <code>.amispack.zip</code> 파일을 가져오세요.</p>
+        </div>
+
+        <div id="packWorkspace" class="pack-workspace hidden">
+          <section class="pack-header">
+            <div class="pack-title-row">
+              <div class="pack-title-meta">
+                <h1 id="packName" class="pack-title"></h1>
+                <span id="packModeBadge" class="badge"></span>
+                <span id="packScreensBadge" class="screen-badge hidden"></span>
+              </div>
+              <div class="pack-head-actions">
+                <button id="toggleSettingsBtn" class="btn btn-outline btn-sm hidden" type="button">⚙ 설정</button>
+                <button id="deletePackBtn" class="btn btn-ghost btn-sm" type="button" title="이 기능 팩 제거">삭제</button>
+              </div>
+            </div>
+            <p id="packDesc" class="pack-desc"></p>
+          </section>
+
+          <!-- Collapsible User Preferences Drawer -->
+          <section id="settingsDrawer" class="card-section settings-drawer hidden">
+            <div class="section-head">
+              <span class="section-title">기본 설정 (다음 실행에도 유지됨)</span>
+              <button id="savePrefsBtn" class="btn btn-primary btn-xs" type="button">설정 저장</button>
+            </div>
+            <div id="settingsFields" class="form-grid"></div>
+          </section>
+
+          <!-- Main Input Form & Run Bar -->
+          <section class="card-section run-card">
+            <div id="inputsFields" class="form-grid"></div>
+            <div id="noInputsBanner" class="no-inputs-banner hidden">
+              현재 열려 있는 AMIS 화면 기준으로 별도 입력 없이 바로 실행합니다.
+            </div>
+            <div class="run-footer">
+              <div id="runMeta" class="run-meta"></div>
+              <button id="runBtn" class="btn btn-primary btn-lg" type="button">실행</button>
+            </div>
+          </section>
+
+          <!-- Results Area -->
+          <section id="resultSection" class="card-section result-section hidden">
+            <div class="section-head">
+              <div class="result-title-wrap">
+                <span class="section-title">실행 결과</span>
+                <span id="verifiedBadge" class="badge hidden"></span>
+                <span id="durationText" class="duration-text"></span>
+              </div>
+              <div id="resultToolbar" class="result-toolbar"></div>
+            </div>
+            <div id="resultBody" class="result-body"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Write Action Confirmation Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3>상태 변경 작업 확인</h3>
+      <p id="confirmText" class="modal-desc"></p>
+      <div id="confirmSideEffects" class="modal-warn"></div>
+      <div class="modal-actions">
+        <button id="confirmCancelBtn" class="btn btn-outline btn-sm" type="button">취소</button>
+        <button id="confirmOkBtn" class="btn btn-primary btn-sm" type="button">확인 후 실행</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import Bundle Preview Modal -->
+  <div id="importModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide">
+      <h3>기능 팩 가져오기 검토</h3>
+      <div id="importSummary" class="import-summary"></div>
+      <div id="importErrors" class="modal-warn hidden"></div>
+      <div class="conflict-row">
+        <label for="conflictSelect">동일 ID 존재 시:</label>
+        <select id="conflictSelect" class="field-input">
+          <option value="overwrite">기존 기능 덮어쓰기 (내 설정은 보존)</option>
+          <option value="copy">새 사본으로 추가 (_2)</option>
+          <option value="skip">기존 기능 건너뛰기</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button id="importCancelBtn" class="btn btn-outline btn-sm" type="button">취소</button>
+        <button id="importCommitBtn" class="btn btn-primary btn-sm" type="button">설치</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.__AMIS_APP_BOOT__ = { token: "__TOKEN__" };
+  </script>
+  <script src="/app.js"></script>
+</body>
+</html>
