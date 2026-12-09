@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.error
 import urllib.request
 import uuid
@@ -926,12 +926,57 @@ def _build_node_selectors(
     return exact_sel, dict(exact_sel), "direct_path"
 
 
+DISABLED_TREE_WARNING = (
+    "대상 화면/컨트롤이 비활성(enabled: false)입니다. 다른 마스크의 화면이면 읽기만 되고 클릭·입력·표 조회는 "
+    "실패합니다. 조작하려면 먼저 `ensure-screens <CODE>`로 활성 마스크에 가져오세요."
+)
+
+
 def _tree_data_with_warnings(res: Mapping[str, Any]) -> Any:
-    """`tree` payload with the response warnings (e.g. max_depth clamped to 12) kept alongside it."""
+    """`tree` payload with the response warnings (e.g. max_depth clamped to 12) kept alongside it,
+    plus a warning when the scanned anchor is disabled (e.g. a screen in another AMIS mask)."""
     data = res.get("data")
     if isinstance(data, dict) and res.get("warnings"):
         data.setdefault("warnings", list(res.get("warnings") or []))
+    if isinstance(data, dict) and isinstance(data.get("root"), Mapping) and data["root"].get("enabled") is False:
+        warnings = data.setdefault("warnings", [])
+        if DISABLED_TREE_WARNING not in warnings:
+            warnings.append(DISABLED_TREE_WARNING)
     return data
+
+
+_MISSING_SCREEN_MARK = "기준 AMIS 화면을 찾지 못했습니다"
+
+
+def _payload_screen_code(payload: Mapping[str, Any]) -> str:
+    sel = payload.get("selector")
+    sel = sel if isinstance(sel, Mapping) else payload
+    return str(sel.get("screen_code") or "")
+
+
+def _explain_missing_screen(
+    command: str,
+    payload: Mapping[str, Any],
+    exc: AmisRpaError,
+    list_windows: Callable[[], List[Mapping[str, Any]]],
+) -> None:
+    """amis_ctl only resolves *enabled* screens for actions/table reads, so a screen open in another
+    mask fails as "기준 AMIS 화면을 찾지 못했습니다". Check the open windows once and, if the screen is
+    open but disabled, raise the real cause (`screens_not_in_active_mask`) instead."""
+    code = _payload_screen_code(payload)
+    if not code or _MISSING_SCREEN_MARK not in (exc.message or ""):
+        return
+    try:
+        wins = [w for w in list_windows() if str(w.get("screen_code") or "") == code]
+    except AmisRpaError:
+        return
+    if wins and all(w.get("enabled") is False for w in wins):
+        raise ScreensUnavailableError(
+            f"{code} 화면은 열려 있지만 다른 마스크에 있어 비활성입니다(읽기만 가능). "
+            f"조작하려면 먼저 `ensure-screens {code}`로 활성 마스크에 가져오세요.",
+            command=command,
+            screens=[{"screen_code": code, "was": "other_mask", "status": "disabled"}],
+        ) from exc
 
 
 def _deepest_depth(node: Any, depth: int = 0) -> int:
@@ -1587,7 +1632,16 @@ class AmisSession:
         effective_timeout = self.default_timeout if timeout is None else timeout
         res = self._send(command, payload, effective_timeout)
         if not res.get("ok"):
-            _raise_for_error(command, res.get("error", {}))
+            try:
+                _raise_for_error(command, res.get("error", {}))
+            except TargetNotFoundError as exc:
+                def list_windows() -> List[Mapping[str, Any]]:
+                    wr = self._send("windows", {"redact": True}, effective_timeout)
+                    if not wr.get("ok"):
+                        raise ProtocolError("windows failed", code="internal", command="windows")
+                    return list((wr.get("data") or {}).get("windows", []))
+                _explain_missing_screen(command, payload, exc, list_windows)
+                raise
         if payload.get("redact", True):
             res = scrub_patient_banner(res)
         return res
@@ -2299,7 +2353,7 @@ def run_once(
                 raise ProtocolError("AMIS bridge is not running (transport=bridge)", code="internal", command=command)
             res = client.ctl(command, payload, timeout=timeout)
             if not res.get("ok"):
-                _raise_for_error(command, res.get("error", {}))
+                _raise_run_once_error(command, payload, res, ctl=ctl, transport=transport)
             return scrub_patient_banner(res) if payload.get("redact", True) else res
     cmd = find_ctl(ctl)
     args = cmd + [command, "--compact", "--json", json.dumps(payload, ensure_ascii=False)]
@@ -2322,8 +2376,19 @@ def run_once(
     except ValueError as exc:
         raise ProtocolError(f"Invalid JSON from amis_ctl: {exc}", code="internal", command=command) from exc
     if not res.get("ok"):
-        _raise_for_error(command, res.get("error", {}))
+        _raise_run_once_error(command, payload, res, ctl=ctl, transport=transport)
     return scrub_patient_banner(res) if payload.get("redact", True) else res
+
+
+def _raise_run_once_error(command: str, payload: Mapping[str, Any], res: Mapping[str, Any], *, ctl: Any, transport: Optional[str]) -> None:
+    try:
+        _raise_for_error(command, res.get("error", {}))
+    except TargetNotFoundError as exc:
+        _explain_missing_screen(
+            command, payload, exc,
+            lambda: list((run_once("windows", {}, ctl=ctl, transport=transport).get("data") or {}).get("windows", [])),
+        )
+        raise
 
 
 def status(*, ctl: Any = None) -> StatusInfo:

@@ -88,6 +88,14 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
         if cmd == "quit":
             reply({"id": rid, "ok": True, "command": "quit", "redacted": True, "data": {"bye": True}, "warnings": []})
             break
+        if (cmd in ("table-read", "click", "input") and os.environ.get("AMIS_STUB_MASK") == "1"
+                and (params.get("selector") or {}).get("screen_code") in ("VOTHER01S", "VGONE01S")
+                and (params.get("selector") or {}).get("screen_code") not in OPENED):
+            reply({"id": rid, "ok": False, "command": cmd, "error": {
+                "code": "target_not_found",
+                "message": "기준 AMIS 화면을 찾지 못했습니다: " + params["selector"]["screen_code"],
+            }})
+            continue
         if cmd == "status":
             if params.get("simulate_sandbox"):
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
@@ -410,6 +418,25 @@ class EnsureScreensTests(unittest.TestCase):
         self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["error"]["code"], "screens_not_in_active_mask")
+
+    def test_other_mask_action_reports_real_cause(self):
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            with self.assertRaises(amis_rpa.ScreensUnavailableError) as cm:
+                amis.click({"screen_code": "VOTHER01S", "path": [0, 2]})
+            self.assertEqual(cm.exception.code, "screens_not_in_active_mask")
+            self.assertIn("ensure-screens VOTHER01S", cm.exception.message)
+            # A screen that is really not open keeps target_not_found.
+            with self.assertRaises(amis_rpa.TargetNotFoundError):
+                amis.click({"screen_code": "VGONE01S", "path": [0, 2]})
+
+    def test_tree_warns_when_anchor_is_disabled(self):
+        res = {"ok": True, "data": {"root": {"control_type": "Window", "enabled": False, "children": []}}, "warnings": []}
+        data = amis_rpa._tree_data_with_warnings(res)
+        self.assertIn(amis_rpa.DISABLED_TREE_WARNING, data["warnings"])
+        compact = amis_rpa.format_compact_tree(data)
+        self.assertIn(amis_rpa.DISABLED_TREE_WARNING, compact["warnings"])
+        ok = amis_rpa._tree_data_with_warnings({"ok": True, "data": {"root": {"enabled": True, "children": []}}})
+        self.assertNotIn("warnings", ok)
 
     def test_recipe_run_ensures_screen_codes_first(self):
         store = amis_rpa.RecipeStore(Path(self.tmp.name) / "local")
