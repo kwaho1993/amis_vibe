@@ -346,6 +346,58 @@ else:
 """
 
 
+class BackgroundAndBannerTests(unittest.TestCase):
+    def test_scrub_patient_banner(self):
+        data = {
+            "lines": ['@s1:e5 [Pane] "(12345678 홍길동 남/59y) 일괄입력 및 조회[VSPSSLR020S]"'],
+            "names": ["결과입력[진단검사][VSPSSLR010S]", "(AGS)표준약어 관리", "조회(1)", "(12345 짧은번호)"],
+            "n": 3,
+        }
+        out = amis_rpa.scrub_patient_banner(data)
+        self.assertNotIn("12345678", json.dumps(out, ensure_ascii=False))
+        self.assertNotIn("홍길동", json.dumps(out, ensure_ascii=False))
+        self.assertIn(amis_rpa.PATIENT_BANNER_MASK, out["lines"][0])
+        self.assertEqual(out["names"], data["names"])
+        self.assertEqual(out["n"], 3)
+
+    def _session(self, sent):
+        amis = amis_rpa.AmisSession.__new__(amis_rpa.AmisSession)
+        amis.raw_values = False
+        amis.default_timeout = 5.0
+        amis._resolve_target = lambda sel, command="": {"screen_code": "VTEST001S", "path": [0, 1]}
+        def fake_send(command, payload, timeout):
+            sent.append((command, payload))
+            return {"ok": True, "data": {"name": "(12345678 홍길동 남/59y) 화면", "background": True}}
+        amis._send = fake_send
+        return amis
+
+    def test_request_scrubs_banner_unless_raw(self):
+        sent = []
+        amis = self._session(sent)
+        res = amis.request("tree", {})
+        self.assertEqual(res["data"]["name"], amis_rpa.PATIENT_BANNER_MASK + " 화면")
+        raw = amis.request("tree", {}, raw=True)
+        self.assertIn("12345678", raw["data"]["name"])
+
+    def test_click_and_input_background_by_default(self):
+        sent = []
+        amis = self._session(sent)
+        amis.click("@s1:e1")
+        amis.click("@s1:e1", foreground=True)
+        amis.input("@s1:e2", text="20261209")
+        amis.input("@s1:e2", text="20261209", foreground=True)
+        self.assertNotIn("foreground", sent[0][1])
+        self.assertTrue(sent[1][1]["foreground"])
+        self.assertNotIn("foreground", sent[2][1])
+        self.assertTrue(sent[3][1]["foreground"])
+
+    def test_cli_exposes_foreground_flag(self):
+        for sub in ("click", "input"):
+            out = subprocess.run([sys.executable, str(Path(__file__).with_name("amis_rpa.py")), sub, "--help"],
+                                 capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            self.assertIn("--foreground", out.stdout)
+
+
 class AmisRpaTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

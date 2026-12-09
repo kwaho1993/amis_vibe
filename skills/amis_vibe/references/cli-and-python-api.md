@@ -95,8 +95,11 @@
   - `status`, `windows`, `surfaces`, `find`, `read`, `table-read`, `table-query`, `popups`, `pick`, `highlight`, `highlight-clear`
 - 단발 조작(쓰기만 `--approve`, `--stdin` 안전 입력). 성공 응답에 `approval: "not_required"|"approved"`가 붙습니다.
   - `python amis_rpa.py open-window <SCREEN_CODE>`: 화면 열기/다른 마스크에서 가져오기(승인 불필요)
-  - `python amis_rpa.py click <@ref | selector> [--mode auto|...] [--toolbar-button NAME] [--approve]`: 실행 전 대상 이름을 확인해(Ref는 스냅샷, 그 밖에는 `read` 1회) `classify_action_name` 규칙으로 쓰기 버튼이면 차단합니다. `--allow-message-box`는 항상 승인이 필요합니다.
-  - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] [--approve]`: 텍스트·Enter·Tab·방향키는 승인 불필요, Ctrl/Alt/Win 조합과 F1~F12는 승인 필요(`classify_keys`). `--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존.
+  - `python amis_rpa.py click <@ref | selector> [--mode auto|...] [--toolbar-button NAME] [--foreground] [--approve]`: 실행 전 대상 이름을 확인해(Ref는 스냅샷, 그 밖에는 `read` 1회) `classify_action_name` 규칙으로 쓰기 버튼이면 차단합니다. `--allow-message-box`는 항상 승인이 필요합니다.
+    - **백그라운드 기본**: `auto`(Button·RadioButton·MenuItem·Hyperlink→Invoke, ListItem·TabItem→Select, CheckBox→Toggle)·`invoke`·`select`·`toggle`·`check`·`uncheck`는 경로 선택자(Ref 포함)면 UIA 패턴만 호출하고 AMIS 포커스·맨 앞 전환을 하지 않습니다. 응답 `data.background: true`, `data.pattern`(`invoke`·`msaa_default_action`·`selection_item`·`toggle`).
+    - 패턴이 없거나(예: `Pane`) 검색식·MSAA 경로·팝업 선택자는 기존 포커스 경로(`background: false`). `--foreground`로 강제할 수 있습니다. 마우스 모드·`focus`·`toolbar`·`maximize`·`restore`는 항상 포커스 경로입니다.
+    - 비활성 컨트롤(다른 마스크 화면)은 `action_failed`("대상 컨트롤이 비활성 상태"), 경로가 없으면 `target_not_found`.
+  - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] [--foreground] [--approve]`: 텍스트·Enter·Tab·방향키는 승인 불필요, Ctrl/Alt/Win 조합과 F1~F12는 승인 필요(`classify_keys`). 선택자 + 텍스트 교체(`--keys`·`--paste`·`--append` 없음)는 Edit `ValuePattern`으로 백그라운드 실행(`data.background: true`, `pattern: "value"`)하고, 그 밖에는 키보드 경로(AMIS 포커스 필요)입니다. `--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존.
   - `python amis_rpa.py dropdown <@ref | selector> --index N[,N]`: 드롭다운 항목 선택(승인 불필요)
   - `python amis_rpa.py table-click-row <@ref | selector> --ordinal N --expected-stdin`: stdin의 `[{"column","value"}]`로 행을 검증한 뒤 클릭(승인 불필요)
   - 쓰기 키워드: `amis_rpa.WRITE_KEYWORDS`(저장·전송·삭제·확정·승인·완료·서명·등록·수정·반영·적용·접수·취소·보고). 이름에 `조회`/`검색`이 있으면 저장·전송·삭제가 없는 한 읽기로 봅니다.

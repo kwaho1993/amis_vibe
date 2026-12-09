@@ -190,6 +190,23 @@ READ_EXEMPT_KEYWORDS: Tuple[str, ...] = ("조회", "검색")
 _MODIFIER_KEYS = frozenset({"ctrl", "control", "alt", "win", "lwin", "rwin", "meta"})
 
 
+# AMIS screen captions embed a patient banner such as "(<등록번호> <성명> <성별>/<나이>)" in control *names*.
+# Names are not covered by value redaction, so every redacted response is scrubbed of this pattern.
+PATIENT_BANNER_RE = re.compile(r"\(\s*\d{6,10}\s+[^()\r\n]{1,40}\)")
+PATIENT_BANNER_MASK = "(<환자정보 가림>)"
+
+
+def scrub_patient_banner(obj: Any) -> Any:
+    """Return a copy of ``obj`` with patient banners in every string replaced by a mask."""
+    if isinstance(obj, str):
+        return PATIENT_BANNER_RE.sub(PATIENT_BANNER_MASK, obj) if "(" in obj else obj
+    if isinstance(obj, dict):
+        return {k: scrub_patient_banner(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [scrub_patient_banner(v) for v in obj]
+    return obj
+
+
 def classify_action_name(name: Any) -> Dict[str, Any]:
     """{'write': bool, 'matched': keyword}. '조회'/'검색' names are reads unless they hold a core write word."""
     text = re.sub(r"\s+", "", str(name or ""))
@@ -1561,6 +1578,8 @@ class AmisSession:
         res = self._send(command, payload, effective_timeout)
         if not res.get("ok"):
             _raise_for_error(command, res.get("error", {}))
+        if payload.get("redact", True):
+            res = scrub_patient_banner(res)
         return res
 
     def _send(self, command: str, payload: Dict[str, Any], effective_timeout: float) -> Dict[str, Any]:
@@ -1993,13 +2012,20 @@ class AmisSession:
         toolbar_button: str = "",
         timeout_ms: int = 15000,
         allow_message_box: bool = False,
+        foreground: bool = False,
     ) -> Dict[str, Any]:
+        """Click a control. Pattern modes (auto/invoke/select/toggle/check/uncheck) run in the background
+        by default (UIA patterns only: no AMIS focus/foreground needed, works under a screen saver).
+        Mouse modes, focus, toolbar and window actions still bring AMIS to the foreground.
+        ``foreground=True`` forces the old focus-first path."""
         params: Dict[str, Any] = {
             "selector": self._resolve_target(selector, command="click"),
             "mode": mode,
             "timeout_ms": timeout_ms,
             "allow_message_box": allow_message_box,
         }
+        if foreground:
+            params["foreground"] = True
         if toolbar_button:
             params["toolbar_button"] = toolbar_button
         return self.request("click", params)["data"]
@@ -2015,7 +2041,11 @@ class AmisSession:
         key_delay_ms: int = 30,
         timeout_ms: int = 15000,
         allow_message_box: bool = False,
+        foreground: bool = False,
     ) -> Dict[str, Any]:
+        """Type into a control. Replacing an Edit's text (selector + text, no keys/paste/append) runs in
+        the background via ValuePattern by default; keys, paste and append use real keyboard input and
+        need the AMIS foreground. ``foreground=True`` forces the keyboard path."""
         params: Dict[str, Any] = {
             "replace": replace,
             "paste": paste,
@@ -2029,6 +2059,8 @@ class AmisSession:
             params["text"] = text
         if keys is not None:
             params["keys"] = list(keys)
+        if foreground:
+            params["foreground"] = True
         return self.request("input", params)["data"]
 
     def dropdown(
@@ -2214,7 +2246,7 @@ def run_once(
             res = client.ctl(command, payload, timeout=timeout)
             if not res.get("ok"):
                 _raise_for_error(command, res.get("error", {}))
-            return res
+            return scrub_patient_banner(res) if payload.get("redact", True) else res
     cmd = find_ctl(ctl)
     args = cmd + [command, "--compact", "--json", json.dumps(payload, ensure_ascii=False)]
     proc = subprocess.run(
@@ -2237,7 +2269,7 @@ def run_once(
         raise ProtocolError(f"Invalid JSON from amis_ctl: {exc}", code="internal", command=command) from exc
     if not res.get("ok"):
         _raise_for_error(command, res.get("error", {}))
-    return res
+    return scrub_patient_banner(res) if payload.get("redact", True) else res
 
 
 def status(*, ctl: Any = None) -> StatusInfo:

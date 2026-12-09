@@ -17,6 +17,7 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
 1. **환자정보(PHI)·검사결과 원문 보호 (`--redact` 기본 ON & 안전 표 조회)**
    - CLI 탐색(`tree`, `find`, `read`, 전체 `table-read`, `table-observe`, `popups`)은 기본적으로 값(`value`, 셀 내용, Edit 입력값)을 `[REDACTED len=N shape=...]`로 마스킹합니다. **임의로 `--raw`를 쓰지 마세요.**
    - **마스킹 우회·개별 셀 UIA 우회 금지**: `find`의 `starts_with` 등으로 마스킹된 값을 한 글자씩 추측해 반복 조회하거나, AMIS 표 셀을 일반 UIA로 개별 탐색하지 마세요. 비-PHI 열(검사코드·플래그·상태 등)이 필요할 때는 아래 **`table-query` / `table-read --unredact-columns`** 1회 호출을 사용합니다.
+   - AMIS 화면 제목 `Pane` 이름에는 환자 배너(`(등록번호 성명 성별/나이)`)가 섞여 있습니다. 출력·응답에서는 `(<환자정보 가림>)`으로 자동 치환되며, 원문을 다시 꺼내지 마세요.
    - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 환자 식별 원문(등록번호·환자명·주민번호·생년월일·연락처·주소)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
 2. **쓰기 동작만 사용자 승인 (코드 레벨 게이트)**
    - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 사용하세요(`--help`로 전체 명령 확인).
@@ -33,7 +34,13 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
    - 승인이 필요하면 대상·부작용을 요약해 미들웨어 UI(`interact --mode choice`)나 채팅으로 확인받은 뒤 `--approve`를 붙이세요. 차단 응답의 `recipe.name`/`matched`로 무엇이 걸렸는지 알 수 있습니다.
    - **안전한 `--stdin` 입력**: PowerShell 따옴표 문제와 명령줄 인자 내 PHI 노출을 피하려면 `input --stdin` 또는 `run --args-stdin`을 사용하세요.
    - **허용 범위 확장**: 대화 중 사용자가 쓰기 동작의 허용 범위를 넓힌 경우(예: *"이 화면 결과 저장까지는 확인 없이 진행해도 돼"*), 합의된 대상·동작 범위에 한해 추가 확인 없이 `--approve`로 실행하고, 범위 밖의 쓰기 동작은 다시 확인받으세요.
-3. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
+3. **UIA 동작은 백그라운드가 기본 (포커스 불필요)**
+   - `click`의 `auto`·`invoke`·`select`·`toggle`·`check`·`uncheck`, 그리고 선택자가 있는 `input --text/--stdin` 값 교체는 UIA 패턴(Invoke·SelectionItem·Toggle·ValuePattern)으로 **AMIS를 앞으로 가져오지 않고** 실행합니다. 터미널이 맨 앞이어도, 화면보호기 중이어도, 대상 화면이 맨 앞 MDI 창이 아니어도(같은 마스크라면) 동작합니다. 응답의 `background: true`와 `pattern`으로 확인합니다.
+   - **포커스가 필요한 동작만** AMIS를 앞으로 가져옵니다: 마우스 모드(`left`·`right`·`middle`·`double`)·`focus`, 키·단축키 입력(`--keys`), `--paste`·`--append`, `open-window`(Ctrl+Space 통합검색), 툴바 버튼, 창 최대화·복원. 이 동작은 화면보호기·잠금 중에는 실패합니다.
+   - 패턴이 없는 대상(예: Invoke가 없는 `Pane`)이나 검색식·MSAA 경로·팝업 대상은 자동으로 기존(포커스) 경로를 탑니다. 강제로 기존 경로를 쓰려면 `--foreground`.
+   - **성공 응답은 "패턴을 호출했다"는 뜻일 뿐입니다.** 동작 뒤에는 표·값을 다시 읽어 실제로 바뀌었는지 확인하세요.
+   - 다른 마스크 화면(`enabled: false`)의 컨트롤은 비활성이라 패턴 동작이 실패합니다(`대상 컨트롤이 비활성 상태`). 먼저 현재 마스크로 가져와야 합니다.
+4. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
    - `unexpected_message_box`, `ambiguous_target`, `access_denied` 오류가 발생하면 임의로 첫 후보를 고르거나 `확인` 버튼을 누르지 말고 즉시 중단해 사용자에게 보고하세요.
 
 ---

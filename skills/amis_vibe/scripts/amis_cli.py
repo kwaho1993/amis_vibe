@@ -15,7 +15,8 @@ import amis_rpa
 
 
 def _print_json(obj: Any) -> None:
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    # Last line of defence: never print an AMIS patient banner "(<등록번호> <성명> ...)" found in names.
+    print(json.dumps(amis_rpa.scrub_patient_banner(obj), ensure_ascii=False, indent=2))
 
 
 def _resolve_selector(
@@ -265,6 +266,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_clk.add_argument("--toolbar-button", default="", help="mode=toolbar 시 툴바 버튼 이름")
     p_clk.add_argument("--timeout-ms", type=int, default=15000)
     p_clk.add_argument("--allow-message-box", action="store_true")
+    p_clk.add_argument("--foreground", action="store_true",
+                       help="패턴 모드도 AMIS를 앞으로 가져와 포커스 후 실행 (기본: UIA 패턴은 백그라운드 실행)")
     p_clk.add_argument("--approve", action="store_true", help="쓰기 동작(저장·전송 등) 실행 승인")
 
     # 8b-2. selection/opening actions (no approval: they do not write data)
@@ -300,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_inp.add_argument("--key-delay-ms", type=int, default=30)
     p_inp.add_argument("--timeout-ms", type=int, default=15000)
     p_inp.add_argument("--allow-message-box", action="store_true")
+    p_inp.add_argument("--foreground", action="store_true",
+                       help="값 교체도 키보드 경로로 실행 (기본: 선택자+텍스트 교체는 ValuePattern 백그라운드 실행)")
     p_inp.add_argument("--approve", action="store_true", help="단축키(Ctrl/Alt/Win/F키)·메시지 창 입력 승인")
 
     # 9. popups
@@ -574,6 +579,7 @@ def main(argv: Sequence[str]) -> int:
                     toolbar_button=args.toolbar_button,
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
+                    foreground=args.foreground,
                 )
             _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
@@ -646,6 +652,7 @@ def main(argv: Sequence[str]) -> int:
                     key_delay_ms=args.key_delay_ms,
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
+                    foreground=args.foreground,
                 )
             _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
