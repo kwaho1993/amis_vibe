@@ -252,6 +252,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_tq.add_argument("--format", dest="fmt", default="json", choices=["json", "csv", "markdown"])
 
     # 8b. click (approval-gated)
+    p_ens = sub.add_parser(
+        "ensure-screens",
+        help="화면들을 활성 마스크에서 쓸 수 있게 준비 (이미 활성이면 그대로, 아니면 open-window 1회 시도)",
+    )
+    p_ens.add_argument("screen_codes", nargs="+", help="화면코드 (공백 또는 쉼표 구분)")
+    p_ens.add_argument("--timeout-ms", type=int, default=15000)
+    _add_ctl_opt(p_ens)
+
     p_clk = sub.add_parser("click", help="단일 컨트롤 클릭 (저장·전송 등 쓰기 버튼·메시지 창 버튼만 --approve 필요)")
     _add_selector_opts(p_clk)
     _add_ctl_opt(p_clk)
@@ -583,6 +591,11 @@ def main(argv: Sequence[str]) -> int:
                 )
             _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
+        if cmd == "ensure-screens":
+            codes = [c for item in args.screen_codes for c in item.split(",")]
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                _print_json(amis.ensure_screens(codes, timeout_ms=args.timeout_ms))
+            return 0
         if cmd == "open-window":
             with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
                 res = amis.open_window(args.screen_code, timeout_ms=args.timeout_ms)
@@ -898,6 +911,14 @@ def main(argv: Sequence[str]) -> int:
             "hint": "사용자에게 작업 내용/부작용을 확인받은 뒤 `--approve`를 추가해 실행하세요.",
         })
         return 3
+    except amis_rpa.ScreensUnavailableError as exc:
+        _print_json({
+            "ok": False,
+            "error": {"code": exc.code, "message": exc.message},
+            "screens": exc.screens,
+            "hint": "필요한 화면을 사용자가 AMIS 활성 마스크에 열어 두거나, 사람이 있을 때 다시 실행하세요.",
+        })
+        return 4
     except amis_rpa.StaleRefError as exc:
         _print_json({
             "ok": False,

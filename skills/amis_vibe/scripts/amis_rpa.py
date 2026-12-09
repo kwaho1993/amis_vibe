@@ -160,6 +160,15 @@ class StaleRefError(AmisRpaError):
     pass
 
 
+class ScreensUnavailableError(AmisRpaError):
+    """Required screens are not usable in the active AMIS mask and could not be opened/brought in."""
+
+    def __init__(self, message: str = "", *, code: str = "screens_not_in_active_mask",
+                 command: str = "ensure-screens", screens: Optional[List[Dict[str, Any]]] = None):
+        super().__init__(message, code=code, command=command)
+        self.screens = list(screens or [])
+
+
 _ERROR_MAP = {
     "access_denied": AccessDeniedError,
     "amis_not_running": AmisNotRunningError,
@@ -173,6 +182,7 @@ _ERROR_MAP = {
     "emergency_stop": EmergencyStoppedError,
     "approval_required": ApprovalRequiredError,
     "stale_ref": StaleRefError,
+    "screens_not_in_active_mask": ScreensUnavailableError,
 }
 
 
@@ -1987,6 +1997,50 @@ class AmisSession:
     def open_window(self, screen_code: str, *, timeout_ms: int = 15000) -> Dict[str, Any]:
         return self.request("open-window", {"screen_code": screen_code, "timeout_ms": timeout_ms})["data"]
 
+    def ensure_screens(self, screen_codes: Sequence[str], *, timeout_ms: int = 15000) -> Dict[str, Any]:
+        """Make sure every screen is open and enabled in the active AMIS mask.
+
+        Screens already usable are left alone. Any other screen (closed, or open in another mask and
+        therefore disabled) gets one `open-window` attempt (Ctrl+Space search + "가져오기"), which needs
+        the AMIS foreground and real keyboard input: it works when someone is at the PC and fails under a
+        screen saver/lock. If a screen is still not usable afterwards, raises `ScreensUnavailableError`
+        (`screens_not_in_active_mask`) listing each screen's state and the open error.
+        """
+        codes = [c for c in dict.fromkeys(str(c).strip() for c in screen_codes) if c]
+
+        def usable() -> Dict[str, bool]:
+            return {w.screen_code: bool(w.enabled) for w in self.windows() if w.screen_code}
+
+        before = usable()
+        report: List[Dict[str, Any]] = []
+        for code in codes:
+            if before.get(code):
+                report.append({"screen_code": code, "status": "ready"})
+                continue
+            entry: Dict[str, Any] = {"screen_code": code, "was": "other_mask" if code in before else "closed"}
+            try:
+                self.open_window(code, timeout_ms=timeout_ms)
+                entry["status"] = "opened"
+            except AmisRpaError as exc:
+                entry["status"] = "failed"
+                entry["error"] = {"code": exc.code, "message": exc.message}
+            report.append(entry)
+        if any(r["status"] != "ready" for r in report):
+            after = usable()
+            for r in report:
+                if r["status"] == "opened" and not after.get(r["screen_code"]):
+                    r["status"] = "failed"
+                    r.setdefault("error", {"code": "not_enabled", "message": "열기 후에도 활성 마스크에서 사용할 수 없는 상태입니다."})
+        failed = [r for r in report if r["status"] == "failed"]
+        if failed:
+            names = ", ".join(f"{r['screen_code']}({r['was']})" for r in failed)
+            raise ScreensUnavailableError(
+                f"활성 마스크에서 사용할 수 없는 화면: {names}. 화면 열기/가져오기는 키보드 입력이 필요해 "
+                "화면보호기·잠금 중(무인)에는 할 수 없습니다. 필요한 화면을 활성 마스크에 열어 두세요.",
+                screens=report,
+            )
+        return {"ok": True, "screens": report}
+
     def describe_click_target(
         self,
         selector: Union[str, Locator, Mapping[str, Any]],
@@ -2871,7 +2925,10 @@ class RecipeStore:
         raw_values: bool = False,
         ctl: Any = None,
         use_bridge: bool = True,
+        ensure_screens: bool = True,
     ) -> Dict[str, Any]:
+        """Run a saved recipe. Its `screen_codes` are first made usable in the active mask
+        (`AmisSession.ensure_screens`: open/bring in if needed, else `screens_not_in_active_mask`)."""
         desc = self.describe_recipe(name)
         if not desc["has_run"]:
             raise ProtocolError(f"Recipe '{name}' does not define `def run(amis, ...)`", code="usage", command="run")
@@ -2918,6 +2975,7 @@ class RecipeStore:
         pc_out: Any = None
         verified: Optional[bool] = None
         with AmisSession(ctl, raw_values=raw_values, use_bridge=use_bridge) as amis:
+            screens = amis.ensure_screens(desc.get("screen_codes") or [])["screens"] if ensure_screens else []
             result = run_fn(amis, **bound)
             pc_fn = getattr(mod, "post_check", None)
             if callable(pc_fn):
@@ -2945,6 +3003,7 @@ class RecipeStore:
             "ok": (verified is not False),
             "recipe": name,
             "read_only": desc["read_only"],
+            "screens": screens,
             "result": result,
             "post_check": pc_out,
             "verified": verified,
@@ -3435,6 +3494,8 @@ def context(
         if s.get("kind") == "popup"
     ]
     open_codes = [str(w["screen_code"]) for w in windows_out if w.get("screen_code")]
+    active_mask = [str(w["screen_code"]) for w in windows_out if w.get("screen_code") and w.get("enabled") is not False]
+    other_mask = [str(w["screen_code"]) for w in windows_out if w.get("screen_code") and w.get("enabled") is False]
     active_code = str(surf.get("active_screen_code", ""))
     active_source = str(surf.get("active_source", "unchecked"))
 
@@ -3477,6 +3538,11 @@ def context(
             next_steps.append(f"amis_rpa.py tree --screen-code {windows_out[0]['screen_code']} -i  # 유일하게 열린 화면")
         elif not windows_out:
             next_steps.append("열린 작업 창이 없습니다. 어떤 화면에서 작업할지 사용자에게 확인하세요.")
+        if other_mask:
+            next_steps.append(
+                f"amis_rpa.py ensure-screens <CODE>  # 다른 마스크 화면 {len(other_mask)}개는 비활성: "
+                "작업 전 활성 마스크로 가져오기(키 입력 필요, 무인 상태면 실패)"
+            )
 
     return {
         "ok": True,
@@ -3490,6 +3556,8 @@ def context(
         "active_source": active_source,
         "focused": surf.get("focused"),
         "windows": windows_out,
+        "active_mask_screens": active_mask,
+        "other_mask_screens": other_mask,
         "popups": popups_out,
         "pending_message_box": (st_dict or {}).get("pending_message_box"),
         "recipes": matching_recipes,

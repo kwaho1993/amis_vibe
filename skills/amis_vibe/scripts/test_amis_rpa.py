@@ -74,6 +74,8 @@ _VSNAP_NODES = {
     (3,): ("Text", "단순 라벨", False, ""),
 }
 
+OPENED = set()
+
 if len(sys.argv) > 1 and sys.argv[1] == "serve":
     for raw in sys.stdin:
         raw = raw.strip()
@@ -197,6 +199,21 @@ if len(sys.argv) > 1 and sys.argv[1] == "serve":
                 reply({"id": rid, "ok": False, "command": cmd, "error": {
                     "code": "target_not_found", "message": "missing"
                 }})
+        elif cmd == "open-window":
+            code = params.get("screen_code", "")
+            if os.environ.get("AMIS_STUB_OPEN_FAIL") == "1":
+                reply({"id": rid, "ok": False, "command": cmd, "error": {
+                    "code": "action_failed", "message": "AMIS 창을 활성 창으로 전환하지 못했습니다."
+                }})
+            else:
+                OPENED.add(code)
+                reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"screen_code": code, "echo": params}, "warnings": []})
+        elif cmd == "windows" and os.environ.get("AMIS_STUB_MASK") == "1":
+            wins = [{"name": "검사결과[VSNAP01S]", "screen_code": "VSNAP01S", "path": [0], "enabled": True, "offscreen": False},
+                    {"name": "예약현황[VOTHER01S]", "screen_code": "VOTHER01S", "path": [1], "enabled": "VOTHER01S" in OPENED, "offscreen": False}]
+            if "VNEW01S" in OPENED:
+                wins.append({"name": "신규[VNEW01S]", "screen_code": "VNEW01S", "path": [2], "enabled": True, "offscreen": False})
+            reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {"windows": wins}, "warnings": []})
         elif cmd == "windows":
             if os.environ.get("AMIS_STUB_ACTIVE") == "1":
                 reply({"id": rid, "ok": True, "command": cmd, "redacted": True, "data": {
@@ -344,6 +361,65 @@ else:
     else:
         reply({"ok": True, "command": cmd, "redacted": True, "data": {"cleared": 1}, "warnings": []})
 """
+
+
+class EnsureScreensTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        stub = Path(self.tmp.name) / "fake_ctl.py"
+        stub.write_text(STUB_SCRIPT, encoding="utf-8")
+        self.ctl = [sys.executable, str(stub)]
+        self._env = dict(os.environ)
+        os.environ["AMIS_RPA_LOCAL_DIR"] = str(Path(self.tmp.name) / "local")
+        os.environ["AMIS_RPA_TRANSPORT"] = "local"
+        os.environ["AMIS_STUB_MASK"] = "1"
+        os.environ.pop("AMIS_STUB_OPEN_FAIL", None)
+
+    def tearDown(self) -> None:
+        os.environ.clear(); os.environ.update(self._env)
+        self.tmp.cleanup()
+
+    def test_ready_screen_is_left_alone(self):
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            out = amis.ensure_screens(["VSNAP01S"])
+        self.assertEqual(out["screens"], [{"screen_code": "VSNAP01S", "status": "ready"}])
+
+    def test_other_mask_and_closed_screens_are_opened(self):
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            out = amis.ensure_screens(["VSNAP01S", "VOTHER01S", "VNEW01S"])
+        self.assertEqual([(r["screen_code"], r["status"]) for r in out["screens"]],
+                         [("VSNAP01S", "ready"), ("VOTHER01S", "opened"), ("VNEW01S", "opened")])
+        self.assertEqual(out["screens"][1]["was"], "other_mask")
+        self.assertEqual(out["screens"][2]["was"], "closed")
+
+    def test_open_failure_raises_screens_not_in_active_mask(self):
+        os.environ["AMIS_STUB_OPEN_FAIL"] = "1"
+        with amis_rpa.AmisSession(self.ctl) as amis:
+            with self.assertRaises(amis_rpa.ScreensUnavailableError) as cm:
+                amis.ensure_screens(["VSNAP01S", "VOTHER01S"])
+        self.assertEqual(cm.exception.code, "screens_not_in_active_mask")
+        failed = [r for r in cm.exception.screens if r["status"] == "failed"]
+        self.assertEqual([r["screen_code"] for r in failed], ["VOTHER01S"])
+        self.assertEqual(failed[0]["error"]["code"], "action_failed")
+
+    def test_cli_ensure_screens_exit_code(self):
+        script = str(Path(__file__).with_name("amis_rpa.py"))
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", AMIS_STUB_OPEN_FAIL="1")
+        res = subprocess.run([sys.executable, script, "ensure-screens", "VOTHER01S", "--ctl", self.ctl[1]],
+                             capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(res.returncode, 4, res.stdout + res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["error"]["code"], "screens_not_in_active_mask")
+
+    def test_recipe_run_ensures_screen_codes_first(self):
+        store = amis_rpa.RecipeStore(Path(self.tmp.name) / "local")
+        code = "def run(amis):" + chr(10) + "    return {'ok': True}" + chr(10)
+        store.save_recipe("other_mask_recipe", code, screen_codes=["VOTHER01S"], read_only=True, description="t")
+        out = store.run_recipe("other_mask_recipe", ctl=self.ctl, use_bridge=False)
+        self.assertEqual(out["screens"][0]["status"], "opened")
+        os.environ["AMIS_STUB_OPEN_FAIL"] = "1"
+        with self.assertRaises(amis_rpa.ScreensUnavailableError):
+            store.run_recipe("other_mask_recipe", ctl=self.ctl, use_bridge=False)
 
 
 class BackgroundAndBannerTests(unittest.TestCase):
@@ -900,6 +976,7 @@ class AmisRpaTests(unittest.TestCase):
         store = amis_rpa.RecipeStore(local_dir)
         env = dict(os.environ)
         env["AMIS_RPA_LOCAL_DIR"] = str(local_dir)
+        env["AMIS_STUB_ACTIVE"] = "1"  # VQUERY01S open and enabled: the run's screen check passes
 
         ro_code = (
             'import amis_rpa\n'

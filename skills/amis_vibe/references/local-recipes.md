@@ -10,7 +10,7 @@
 ├── locators/
 │   └── <SCREEN_CODE>.json   # 화면별 검증된 탐색 사슬(Locator) 모음
 ├── recipes/
-│   ├── index.json           # 레시피 메타데이터 (screen_codes, read_only, params, verified_at)
+│   ├── index.json           # 레시피 메타데이터 (screen_codes, read_only, params, verified_at). screen_codes는 실행 전 `ensure_screens` 대상
 │   └── <recipe_name>.py     # 파라미터화된 재사용 Python 함수/스크립트
 └── scratch/                 # 일회성 진단/테스트용 임시 스크립트
 ```
