@@ -102,6 +102,11 @@
     - **백그라운드 기본**: `auto`(Button·RadioButton·MenuItem·Hyperlink→Invoke, ListItem·TabItem→Select, CheckBox→Toggle)·`invoke`·`select`·`toggle`·`check`·`uncheck`는 경로 선택자(Ref 포함)면 UIA 패턴만 호출하고 AMIS 포커스·맨 앞 전환을 하지 않습니다. 응답 `data.background: true`, `data.pattern`(`invoke`·`msaa_default_action`·`selection_item`·`toggle`).
     - 패턴이 없거나(예: `Pane`) 검색식·MSAA 경로·팝업 선택자는 기존 포커스 경로(`background: false`). `--foreground`로 강제할 수 있습니다. 마우스 모드·`focus`·`toolbar`·`maximize`·`restore`는 항상 포커스 경로입니다.
     - 비활성 컨트롤(다른 마스크 화면)은 `action_failed`("대상 컨트롤이 비활성 상태"), 경로가 없으면 `target_not_found`.
+    - **동적 대기** (`--wait`, `--no-wait`, `--wait-table REF|PATH`, `--wait-value REF|PATH=TEXT`, `--wait-timeout-ms`; Python `click(..., wait=None|True|False|{"table": sel}|{"value": sel, "text": ...})`):
+      - 기본 적용: 이름에 `조회`가 들어간 버튼, 쓰기 키워드 버튼. 그 밖(`▶`, 체크박스 등)과 `input`은 `--wait`/조건 옵션을 줄 때만.
+      - 동작 **전에** AMIS 프로세스 최상위 창 이벤트(WinEvent 훅, 일반 권한에서 관리자 AMIS도 수신)를 기록하기 시작합니다. 30ms짜리 로딩 창 깜빡임도 놓치지 않습니다.
+      - 완료 기준: 알림 창(제목 `" "`) 표시 → `notification` / 그 밖의 AMIS 창 표시 → `window`(메시지 창이면 `message_box`) / 로딩 창만 → 마지막 숨김 뒤 0.5초 `loading` / 둘 다 없음 → 조건이 있으면 충족 시 `condition`, 없으면 0.5초 뒤 `none`(`reloaded: false`) / 30초 → `timeout`(`warning: wait_timeout`).
+      - 결과 `data.wait = {type, reloaded, loading_count, ms}`. `ms`는 동작 응답 뒤 완료 기준 이벤트까지의 시간입니다. 실측: 환자별 작업현황 `조회` → `loading`(알림 없음), 결과입력 `조회`·`▶` → `notification`(약 0.2초).
   - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] [--foreground] [--approve]`: 텍스트·Enter·Tab·방향키는 승인 불필요, Ctrl/Alt/Win 조합과 F1~F12는 승인 필요(`classify_keys`). 선택자 + 텍스트 교체(`--keys`·`--paste`·`--append` 없음)는 Edit `ValuePattern`으로 백그라운드 실행(`data.background: true`, `pattern: "value"`)하고, 그 밖에는 키보드 경로(AMIS 포커스 필요)입니다. `--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존.
   - `python amis_rpa.py dropdown <@ref | selector> --index N[,N]`: 드롭다운 항목 선택(승인 불필요)
   - `python amis_rpa.py table-click-row <@ref | selector> --ordinal N --expected-stdin`: stdin의 `[{"column","value"}]`로 행을 검증한 뒤 클릭(승인 불필요)

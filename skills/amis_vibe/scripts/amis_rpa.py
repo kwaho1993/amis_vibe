@@ -206,12 +206,37 @@ PATIENT_BANNER_RE = re.compile(r"\(\s*\d{6,10}\s+[^()\r\n]{1,40}\)")
 PATIENT_BANNER_MASK = "(<환자정보 가림>)"
 
 
+# AMIS "button edits" (Edit/ComboBox with an inner Button) name that Button after the field's *value*
+# (e.g. the 병원등록번호 field's button is named with the registration number). Values are redacted but
+# names are not, so inner Button names are masked unless they are fixed UI words.
+EDIT_BUTTON_UI_NAMES = frozenset({"", "오픈", "닫기", "열기", "...", "▼", "▲", "◀", "▶", "검색", "조회", "삭제", "지우기"})
+_VALUE_CONTAINER_TYPES = frozenset({"Edit", "ComboBox"})
+
+
+def _mask_value_like(text: str) -> str:
+    if text.isdigit():
+        shape = "digits"
+    elif re.fullmatch(r"[가-힣\s]+", text):
+        shape = "hangul"
+    else:
+        shape = "mixed"
+    return f"[REDACTED len={len(text)} shape={shape}]"
+
+
 def scrub_patient_banner(obj: Any) -> Any:
-    """Return a copy of ``obj`` with patient banners in every string replaced by a mask."""
+    """Return a copy of ``obj`` with PHI hidden in control *names*: patient banners in every string,
+    and value-carrying Button names inside Edit/ComboBox tree nodes."""
     if isinstance(obj, str):
         return PATIENT_BANNER_RE.sub(PATIENT_BANNER_MASK, obj) if "(" in obj else obj
     if isinstance(obj, dict):
-        return {k: scrub_patient_banner(v) for k, v in obj.items()}
+        out = {k: scrub_patient_banner(v) for k, v in obj.items()}
+        children = out.get("children")
+        if out.get("control_type") in _VALUE_CONTAINER_TYPES and isinstance(children, list):
+            for ch in children:
+                if (isinstance(ch, dict) and ch.get("control_type") == "Button"
+                        and isinstance(ch.get("name"), str) and ch["name"].strip() not in EDIT_BUTTON_UI_NAMES):
+                    ch["name"] = _mask_value_like(ch["name"])
+        return out
     if isinstance(obj, list):
         return [scrub_patient_banner(v) for v in obj]
     return obj
@@ -237,6 +262,157 @@ def classify_keys(keys: Optional[Sequence[str]]) -> Dict[str, Any]:
         if any(p in _MODIFIER_KEYS or re.fullmatch(r"f\d{1,2}", p) for p in parts):
             matched.append(str(key))
     return {"write": bool(matched), "matched": matched}
+
+
+# ---- Dynamic wait (AMIS loading/notification windows) ----
+# AMIS shows a pooled top-level ``frmLoading`` window while a query runs (sometimes twice in a row,
+# for a few ms each) and then a notification window titled " " for ~3 s. A WinEvent hook on the AMIS
+# process sees every SHOW/HIDE in order, so even a 30 ms flash is not missed. Works from a
+# non-elevated agent against an elevated AMIS (out-of-context hook).
+LOADING_TITLE = "frmLoading"
+NOTIFICATION_TITLE = " "
+WAIT_SETTLE_S = 0.5
+WAIT_TIMEOUT_S = 30.0
+_IGNORED_WINDOW_CLASSES = ("IME", "MSCTFIME UI", "SysShadow", "tooltips_class32", "#32774")
+_IGNORED_WINDOW_TITLES = ("TimerNativeWindow", "Default IME", "MSCTFIME UI")
+
+
+def _wait_kind(title: str, cls: str) -> str:
+    if title == LOADING_TITLE:
+        return "loading"
+    if title == NOTIFICATION_TITLE:
+        return "notification"
+    if cls in _IGNORED_WINDOW_CLASSES or title in _IGNORED_WINDOW_TITLES:
+        return ""
+    return "other"
+
+
+def decide_wait(
+    events: Sequence[Tuple[float, str, str]],
+    *,
+    now: float,
+    action_end: float,
+    settle_s: float = WAIT_SETTLE_S,
+    timeout_s: float = WAIT_TIMEOUT_S,
+    condition: Optional[bool] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decide whether a dynamic wait is over. ``events`` are (time, "SHOW"|"HIDE", kind) in order,
+    kind in loading/notification/other. Returns the result dict, or None to keep waiting.
+
+    - notification shown (with or without loading)      -> done at the notification
+    - another AMIS window shown (message box, popup)    -> done, caller classifies it
+    - loading only                                     -> done ``settle_s`` after the last loading hide
+    - nothing, condition given                         -> done when the condition holds
+    - nothing, no condition                            -> done ``settle_s`` after the action (reloaded=False)
+    """
+    loading_count = sum(1 for _, ev, kind in events if ev == "SHOW" and kind == "loading")
+    base = {"loading_count": loading_count}
+    for t, ev, kind in events:
+        if ev == "SHOW" and kind == "notification":
+            return {"type": "notification", "reloaded": True, "at": t, **base}
+        if ev == "SHOW" and kind == "other":
+            return {"type": "window", "reloaded": loading_count > 0, "at": t, **base}
+    if now - action_end >= timeout_s:
+        return {"type": "timeout", "reloaded": loading_count > 0, "at": now, **base}
+    if loading_count:
+        last = [e for e in events if e[2] == "loading"][-1]
+        if last[1] == "HIDE" and now - max(last[0], action_end) >= settle_s:
+            return {"type": "loading", "reloaded": True, "at": last[0], **base}
+        return None
+    if condition is not None:
+        return {"type": "condition", "reloaded": None, "at": now, **base} if condition else None
+    if now - action_end >= settle_s:
+        return {"type": "none", "reloaded": False, "at": now, **base}
+    return None
+
+
+class AmisWindowEvents:
+    """Record SHOW/HIDE of the AMIS process's top-level windows (WinEvent hook on its own thread).
+
+    Start it *before* the action: background Invoke only returns after AMIS has finished the query,
+    so the loading window may already have come and gone."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = int(pid)
+        self.events: List[Tuple[float, str, str]] = []
+        self.installed = False
+        self._tid = 0
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="amis-winevent", daemon=True)
+
+    def _run(self) -> None:
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        proc_t = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
+        user32.SetWinEventHook.restype = wt.HANDLE
+        user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, proc_t, wt.DWORD, wt.DWORD, wt.DWORD]
+        names = {0x8002: "SHOW", 0x8003: "HIDE"}
+
+        def callback(_hook, event, hwnd, id_obj, id_child, _thread, _ms):
+            if id_obj != 0 or id_child != 0 or not hwnd or event not in names:
+                return
+            if user32.GetWindowLongW(hwnd, -16) & 0x40000000:  # WS_CHILD
+                return
+            title = ctypes.create_unicode_buffer(64)
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetWindowTextW(hwnd, title, 64)
+            user32.GetClassNameW(hwnd, cls, 64)
+            kind = _wait_kind(title.value, cls.value)
+            if kind:
+                self.events.append((time.monotonic(), names[event], kind))
+
+        self._proc = proc_t(callback)
+        self._tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        hook = user32.SetWinEventHook(0x8002, 0x8003, None, self._proc, self.pid, 0, 0)
+        self.installed = bool(hook)
+        self._ready.set()
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        if hook:
+            user32.UnhookWinEvent(hook)
+
+    def start(self) -> "AmisWindowEvents":
+        if os.name == "nt" and self.pid > 0:
+            self._thread.start()
+            self._ready.wait(2.0)
+        return self
+
+    def stop(self) -> None:
+        if self._tid:
+            import ctypes
+            ctypes.windll.user32.PostThreadMessageW(self._tid, 0x0012, 0, 0)  # WM_QUIT
+            self._thread.join(2.0)
+
+    def wait(
+        self,
+        *,
+        action_end: float,
+        condition: Optional[Callable[[], bool]] = None,
+        settle_s: float = WAIT_SETTLE_S,
+        timeout_s: float = WAIT_TIMEOUT_S,
+        poll_s: float = 0.05,
+        condition_poll_s: float = 0.3,
+    ) -> Dict[str, Any]:
+        next_cond = 0.0
+        cond_value: Optional[bool] = None
+        while True:
+            now = time.monotonic()
+            if condition is not None and now >= next_cond:
+                try:
+                    cond_value = bool(condition())
+                except AmisRpaError:
+                    cond_value = False
+                next_cond = time.monotonic() + condition_poll_s
+                now = time.monotonic()
+            res = decide_wait(list(self.events), now=now, action_end=action_end, settle_s=settle_s,
+                              timeout_s=timeout_s, condition=cond_value)
+            if res is not None:
+                res["ms"] = int(round((res.pop("at") - action_end) * 1000)) if res["type"] != "timeout" else int(timeout_s * 1000)
+                return res
+            time.sleep(poll_s)
 
 
 def _raise_for_error(command: str, err: Mapping[str, Any]) -> None:
@@ -2095,6 +2271,70 @@ class AmisSession:
             )
         return {"ok": True, "screens": report}
 
+    def _amis_pid(self) -> int:
+        pid = getattr(self, "_cached_amis_pid", None)
+        if pid is None:
+            pid = 0
+            if os.name == "nt":
+                try:
+                    import ctypes
+                    import ctypes.wintypes as wt
+                    hwnd = int(self.status().amis_hwnd or "0", 16)
+                    out = wt.DWORD()
+                    if hwnd:
+                        ctypes.windll.user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(out))
+                    pid = int(out.value)
+                except (AmisRpaError, ValueError, OSError):
+                    pid = 0
+            self._cached_amis_pid = pid
+        return pid
+
+    def _wait_condition(self, wait: Mapping[str, Any]) -> Optional[Callable[[], bool]]:
+        """Build the 4th-type condition: {"table": selector} (table content changes) or
+        {"value": selector, "text": str} (Edit value equals text). Values stay in memory."""
+        if wait.get("table") is not None:
+            sel = wait["table"]
+            def table_hash() -> str:
+                tb = self.table_read(sel, raw=True)
+                return repr([getattr(r, "__dict__", r) for r in tb.rows])
+            before = table_hash()
+            return lambda: table_hash() != before
+        if wait.get("value") is not None:
+            sel, want = wait["value"], str(wait.get("text", ""))
+            return lambda: str(self.read(sel, prop="value", raw=True).get("value", "")).strip() == want.strip()
+        return None
+
+    def _run_with_wait(self, action: Callable[[], Dict[str, Any]], wait: Any) -> Dict[str, Any]:
+        """Run ``action`` with a dynamic wait (see ``decide_wait``) when ``wait`` is truthy.
+        ``wait`` may be True or a dict with table/value condition and settle_s/timeout_s."""
+        if not wait:
+            return action()
+        opts: Dict[str, Any] = dict(wait) if isinstance(wait, Mapping) else {}
+        condition = self._wait_condition(opts)
+        rec = AmisWindowEvents(self._amis_pid()).start()
+        try:
+            data = action()
+            action_end = time.monotonic()
+            if not rec.installed and condition is None:
+                info: Dict[str, Any] = {"type": "unavailable", "reloaded": None, "loading_count": 0, "ms": 0}
+            else:
+                info = rec.wait(action_end=action_end, condition=condition,
+                                settle_s=float(opts.get("settle_s", WAIT_SETTLE_S)),
+                                timeout_s=float(opts.get("timeout_s", WAIT_TIMEOUT_S)))
+        finally:
+            rec.stop()
+        if info["type"] == "window":
+            try:
+                if self.status().pending_message_box:
+                    info["type"] = "message_box"
+            except AmisRpaError:
+                pass
+        if info["type"] == "timeout":
+            info["warning"] = "wait_timeout"
+        out = dict(data) if isinstance(data, Mapping) else {"result": data}
+        out["wait"] = info
+        return out
+
     def describe_click_target(
         self,
         selector: Union[str, Locator, Mapping[str, Any]],
@@ -2121,11 +2361,19 @@ class AmisSession:
         timeout_ms: int = 15000,
         allow_message_box: bool = False,
         foreground: bool = False,
+        wait: Any = None,
     ) -> Dict[str, Any]:
         """Click a control. Pattern modes (auto/invoke/select/toggle/check/uncheck) run in the background
         by default (UIA patterns only: no AMIS focus/foreground needed, works under a screen saver).
         Mouse modes, focus, toolbar and window actions still bring AMIS to the foreground.
-        ``foreground=True`` forces the old focus-first path."""
+        ``foreground=True`` forces the old focus-first path.
+
+        ``wait``: dynamic wait after the click (loading/notification windows, see ``decide_wait``).
+        None = auto (on for '조회' buttons and write-keyword buttons), True/False, or a dict
+        {"table": selector} / {"value": selector, "text": ...} for screens without those windows.
+        The result then carries ``wait: {type, reloaded, loading_count, ms}``."""
+        if wait is None:
+            wait = self.auto_wait(selector, toolbar_button=toolbar_button)
         params: Dict[str, Any] = {
             "selector": self._resolve_target(selector, command="click"),
             "mode": mode,
@@ -2136,7 +2384,16 @@ class AmisSession:
             params["foreground"] = True
         if toolbar_button:
             params["toolbar_button"] = toolbar_button
-        return self.request("click", params)["data"]
+        return self._run_with_wait(lambda: self.request("click", params)["data"], wait)
+
+    def auto_wait(self, selector: Any, *, toolbar_button: str = "", info: Optional[Mapping[str, Any]] = None) -> bool:
+        """Default dynamic-wait rule: '조회' buttons (AMIS query pattern) and write-keyword buttons."""
+        if info is None:
+            try:
+                info = self.describe_click_target(selector, toolbar_button=toolbar_button)
+            except AmisRpaError:
+                return False
+        return "조회" in re.sub(r"\s+", "", str(info.get("name", ""))) or bool(info.get("write"))
 
     def input(
         self,
@@ -2150,6 +2407,7 @@ class AmisSession:
         timeout_ms: int = 15000,
         allow_message_box: bool = False,
         foreground: bool = False,
+        wait: Any = False,
     ) -> Dict[str, Any]:
         """Type into a control. Replacing an Edit's text (selector + text, no keys/paste/append) runs in
         the background via ValuePattern by default; keys, paste and append use real keyboard input and
@@ -2169,7 +2427,7 @@ class AmisSession:
             params["keys"] = list(keys)
         if foreground:
             params["foreground"] = True
-        return self.request("input", params)["data"]
+        return self._run_with_wait(lambda: self.request("input", params)["data"], wait)
 
     def dropdown(
         self,

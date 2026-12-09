@@ -449,6 +449,56 @@ class EnsureScreensTests(unittest.TestCase):
             store.run_recipe("other_mask_recipe", ctl=self.ctl, use_bridge=False)
 
 
+class DynamicWaitTests(unittest.TestCase):
+    def test_window_kinds(self):
+        self.assertEqual(amis_rpa._wait_kind("frmLoading", "WindowsForms10.Window.8.app.0.1"), "loading")
+        self.assertEqual(amis_rpa._wait_kind(" ", "WindowsForms10.Window.8.app.0.1"), "notification")
+        self.assertEqual(amis_rpa._wait_kind("TimerNativeWindow", "WindowsForms10.Window.0.app.0.1"), "")
+        self.assertEqual(amis_rpa._wait_kind("Default IME", "IME"), "")
+        self.assertEqual(amis_rpa._wait_kind("AMIS", "WindowsForms10.Window.8.app.0.1"), "other")
+
+    def decide(self, events, now, **kw):
+        return amis_rpa.decide_wait(events, now=now, action_end=10.0, settle_s=0.5, timeout_s=30.0, **kw)
+
+    def test_notification_ends_wait_with_or_without_loading(self):
+        both = [(9.9, "SHOW", "loading"), (9.93, "HIDE", "loading"), (9.94, "SHOW", "loading"),
+                (10.0, "HIDE", "loading"), (10.14, "SHOW", "notification")]
+        res = self.decide(both, 10.15)
+        self.assertEqual((res["type"], res["reloaded"], res["loading_count"]), ("notification", True, 2))
+        only = self.decide([(10.3, "SHOW", "notification")], 10.31)
+        self.assertEqual((only["type"], only["loading_count"]), ("notification", 0))
+
+    def test_loading_only_waits_settle_after_last_hide(self):
+        ev = [(9.9, "SHOW", "loading"), (10.05, "HIDE", "loading")]
+        self.assertIsNone(self.decide(ev, 10.3))                  # notification may still come
+        self.assertIsNone(self.decide(ev + [(10.4, "SHOW", "loading")], 11.0))  # shown again
+        res = self.decide(ev, 10.6)
+        self.assertEqual((res["type"], res["reloaded"]), ("loading", True))
+
+    def test_nothing_uses_condition_or_short_settle(self):
+        self.assertIsNone(self.decide([], 10.2))
+        none = self.decide([], 10.5)
+        self.assertEqual((none["type"], none["reloaded"]), ("none", False))
+        self.assertIsNone(self.decide([], 12.0, condition=False))
+        self.assertEqual(self.decide([], 12.0, condition=True)["type"], "condition")
+
+    def test_other_window_and_timeout(self):
+        self.assertEqual(self.decide([(10.2, "SHOW", "other")], 10.21)["type"], "window")
+        self.assertEqual(self.decide([(9.9, "SHOW", "loading")], 40.1)["type"], "timeout")
+
+    def test_session_runs_action_with_wait_and_marks_message_box(self):
+        amis = amis_rpa.AmisSession.__new__(amis_rpa.AmisSession)
+        amis._cached_amis_pid = 0
+        res = amis._run_with_wait(lambda: {"clicked": True}, True)
+        self.assertTrue(res["clicked"])
+        self.assertEqual(res["wait"]["type"], "unavailable")   # no AMIS process to hook
+        self.assertEqual(amis._run_with_wait(lambda: {"clicked": True}, False), {"clicked": True})
+        amis.auto_wait  # exists
+        self.assertTrue(amis.auto_wait(None, info={"name": "접수 조회", "write": False}))
+        self.assertTrue(amis.auto_wait(None, info={"name": "저장", "write": True}))
+        self.assertFalse(amis.auto_wait(None, info={"name": "▶", "write": False}))
+
+
 class BackgroundAndBannerTests(unittest.TestCase):
     def test_scrub_patient_banner(self):
         data = {
@@ -462,6 +512,26 @@ class BackgroundAndBannerTests(unittest.TestCase):
         self.assertIn(amis_rpa.PATIENT_BANNER_MASK, out["lines"][0])
         self.assertEqual(out["names"], data["names"])
         self.assertEqual(out["n"], 3)
+
+    def test_scrub_masks_value_named_buttons_inside_edits(self):
+        node = {"control_type": "Pane", "name": "panel", "children": [
+            {"control_type": "Edit", "name": "[REDACTED len=8 shape=digits]", "children": [
+                {"control_type": "Edit", "name": "[REDACTED len=8 shape=digits]", "children": []},
+                {"control_type": "Button", "name": "12345678", "children": []},
+            ]},
+            {"control_type": "ComboBox", "name": "I", "children": [
+                {"control_type": "Button", "name": "오픈", "children": []},
+            ]},
+            {"control_type": "Button", "name": "조회", "children": []},
+        ]}
+        out = amis_rpa.scrub_patient_banner({"root": node})
+        edit_btn = out["root"]["children"][0]["children"][1]["name"]
+        self.assertEqual(edit_btn, "[REDACTED len=8 shape=digits]")
+        self.assertEqual(out["root"]["children"][1]["children"][0]["name"], "오픈")
+        self.assertEqual(out["root"]["children"][2]["name"], "조회")
+        self.assertNotIn("12345678", json.dumps(out))
+        lines = amis_rpa.format_compact_tree(out)["lines"]
+        self.assertFalse(any("12345678" in l for l in lines))
 
     def _session(self, sent):
         amis = amis_rpa.AmisSession.__new__(amis_rpa.AmisSession)
@@ -1228,6 +1298,9 @@ class AmisRpaTests(unittest.TestCase):
         read_click = _cli("click", btn_ref, "--ctl", str(self.stub_path))
         self.assertEqual(read_click.returncode, 0, read_click.stderr)
         self.assertEqual(json.loads(read_click.stdout)["approval"], "not_required")
+        self.assertIn("wait", json.loads(read_click.stdout)["data"])  # '조회' gets the dynamic wait by default
+        nowait_click = _cli("click", btn_ref, "--no-wait", "--ctl", str(self.stub_path))
+        self.assertNotIn("wait", json.loads(nowait_click.stdout)["data"])
 
         save_click = _cli("click", btn_ref, "--mode", "toolbar", "--toolbar-button", "결과 저장", "--ctl", str(self.stub_path))
         self.assertEqual(save_click.returncode, 3)
@@ -1251,6 +1324,7 @@ class AmisRpaTests(unittest.TestCase):
         text_inp = _cli("input", edit_ref, "--stdin", "--ctl", str(self.stub_path), stdin_text="2026-12-09\n")
         self.assertEqual(text_inp.returncode, 0, text_inp.stderr)
         self.assertEqual(json.loads(text_inp.stdout)["approval"], "not_required")
+        self.assertNotIn("wait", json.loads(text_inp.stdout)["data"])  # input waits only on request
 
         blocked_inp = _cli("input", edit_ref, "--stdin", "--keys", "Ctrl+S", "--ctl", str(self.stub_path), stdin_text="SECRET_PATIENT_VAL\n")
         self.assertEqual(blocked_inp.returncode, 3)

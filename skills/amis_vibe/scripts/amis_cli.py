@@ -97,6 +97,55 @@ def _has_explicit_selector_opts(args: argparse.Namespace) -> bool:
     )
 
 
+def _wait_target(spec: str, args: argparse.Namespace) -> Any:
+    """--wait-table/--wait-value target: a Ref (@sXXXX:eN) or a comma path on --screen-code."""
+    spec = spec.strip()
+    if spec.startswith("@"):
+        return amis_rpa.parse_qualified_ref(spec, command=args.command)[0]
+    if not getattr(args, "screen_code", ""):
+        raise amis_rpa.ProtocolError("경로로 대기 대상을 줄 때는 --screen-code가 필요합니다(또는 @ref 사용).",
+                                     code="usage", command=args.command)
+    try:
+        path = [int(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        raise amis_rpa.ProtocolError(f"대기 대상은 @ref 또는 0,1,2 형식 경로여야 합니다: {spec!r}",
+                                     code="usage", command=args.command)
+    return {"screen_code": args.screen_code, "path": path}
+
+
+def _wait_arg(args: argparse.Namespace, default: Any) -> Any:
+    """--wait/--no-wait/--wait-table/--wait-value/--wait-timeout-ms -> session ``wait`` argument."""
+    if getattr(args, "no_wait", False):
+        return False
+    opts: Dict[str, Any] = {}
+    if getattr(args, "wait_table", ""):
+        opts["table"] = _wait_target(args.wait_table, args)
+    if getattr(args, "wait_value", ""):
+        spec, sep, text = args.wait_value.partition("=")
+        if not sep:
+            raise amis_rpa.ProtocolError("--wait-value는 대상=값 형식입니다 (예: @s1:e5=2026-12-09).",
+                                         code="usage", command=args.command)
+        opts["value"], opts["text"] = _wait_target(spec, args), text
+    if getattr(args, "wait_timeout_ms", None):
+        opts["timeout_s"] = args.wait_timeout_ms / 1000.0
+    if opts or getattr(args, "wait", False):
+        return opts or True
+    return default
+
+
+def _add_wait_opts(p: argparse.ArgumentParser, *, auto: bool) -> None:
+    g = p.add_argument_group("동적 대기 (AMIS 로딩 창·알림 창 기준)")
+    g.add_argument("--wait", action="store_true",
+                   help="동작 뒤 동적 대기" + (" (조회·쓰기 버튼은 기본 적용)" if auto else ""))
+    if auto:
+        g.add_argument("--no-wait", action="store_true", help="기본 동적 대기 끄기")
+    g.add_argument("--wait-table", default="", metavar="REF|PATH",
+                   help="로딩·알림 창이 없을 때 이 표 내용이 바뀌면 대기 완료")
+    g.add_argument("--wait-value", default="", metavar="REF|PATH=TEXT",
+                   help="로딩·알림 창이 없을 때 이 입력칸 값이 TEXT가 되면 대기 완료")
+    g.add_argument("--wait-timeout-ms", type=int, default=0, help="최대 대기 (기본 30000)")
+
+
 def _resolve_target_arg(
     args: argparse.Namespace,
     store: amis_rpa.RecipeStore,
@@ -277,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clk.add_argument("--foreground", action="store_true",
                        help="패턴 모드도 AMIS를 앞으로 가져와 포커스 후 실행 (기본: UIA 패턴은 백그라운드 실행)")
     p_clk.add_argument("--approve", action="store_true", help="쓰기 동작(저장·전송 등) 실행 승인")
+    _add_wait_opts(p_clk, auto=True)
 
     # 8b-2. selection/opening actions (no approval: they do not write data)
     p_ow = sub.add_parser("open-window", help="화면코드로 AMIS 작업 창 열기/가져오기 (승인 불필요)")
@@ -314,6 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inp.add_argument("--foreground", action="store_true",
                        help="값 교체도 키보드 경로로 실행 (기본: 선택자+텍스트 교체는 ValuePattern 백그라운드 실행)")
     p_inp.add_argument("--approve", action="store_true", help="단축키(Ctrl/Alt/Win/F키)·메시지 창 입력 승인")
+    _add_wait_opts(p_inp, auto=False)
 
     # 9. popups
     p_pop = sub.add_parser("popups", help="소유 WinForms 드롭다운/체크/표 팝업 창 조회")
@@ -562,8 +613,11 @@ def main(argv: Sequence[str]) -> int:
         if cmd == "click":
             target = _resolve_target_arg(args, store)
             with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
-                if not args.approve:
+                try:
                     info = amis.describe_click_target(target, toolbar_button=args.toolbar_button)
+                except amis_rpa.AmisRpaError:
+                    info = {"name": "", "write": False, "matched": ""}
+                if not args.approve:
                     reason = "message_box" if args.allow_message_box else ("write_keyword" if info["write"] else "")
                     if reason:
                         what = "메시지 창 버튼" if reason == "message_box" else f"쓰기 버튼('{info['matched']}' 포함)"
@@ -588,6 +642,7 @@ def main(argv: Sequence[str]) -> int:
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
                     foreground=args.foreground,
+                    wait=_wait_arg(args, amis.auto_wait(target, info=info)),
                 )
             _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
@@ -666,6 +721,7 @@ def main(argv: Sequence[str]) -> int:
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
                     foreground=args.foreground,
+                    wait=_wait_arg(args, False),
                 )
             _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
