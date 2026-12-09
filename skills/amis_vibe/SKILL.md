@@ -18,12 +18,21 @@ AMIS3(Windows WinForms/UIA+MSAA 기반 병원 정보시스템) 화면을 탐색�
    - CLI 탐색(`tree`, `find`, `read`, 전체 `table-read`, `table-observe`, `popups`)은 기본적으로 값(`value`, 셀 내용, Edit 입력값)을 `[REDACTED len=N shape=...]`로 마스킹합니다. **임의로 `--raw`를 쓰지 마세요.**
    - **마스킹 우회·개별 셀 UIA 우회 금지**: `find`의 `starts_with` 등으로 마스킹된 값을 한 글자씩 추측해 반복 조회하거나, AMIS 표 셀을 일반 UIA로 개별 탐색하지 마세요. 비-PHI 열(검사코드·플래그·상태 등)이 필요할 때는 아래 **`table-query` / `table-read --unredact-columns`** 1회 호출을 사용합니다.
    - `AmisSession(raw_values=True)` 또는 `--raw`는 **사용자가 직접 실행하는 Python 앱/스크립트 메모리 내부 데이터 처리 전용**입니다. 에이전트는 환자 식별 원문(등록번호·환자명·주민번호·생년월일·연락처·주소)을 stdout, 터미널, 대화 응답, 로그, 임시 파일에 **절대 출력하거나 저장하지 마세요.**
-2. **상태 변경 전 사용자 확인 & 코드 레벨 승인 게이트**
-   - **읽기 전용 명령**(`context`, `preflight`, `status`, `windows`, `surfaces`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes`)은 승인 없이 실행할 수 있습니다.
-   - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 기본적으로 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 단일 CLI로 사용하세요 (`amis_rpa.py --help`로 전체 명령/옵션 자기발견 가능; 단발 쓰기 `click`/`input`도 통합 CLI에 노출되나 `--approve` 필수이며, 복합 흐름(`dropdown`/`popup-check`/`popup-row`/`table-click-row`)은 Python `AmisSession` 또는 검증된 레시피로 실행).
-   - **상태 변경 동작/레시피 승인 게이트**: CLI `click`/`input`이나 `read_only=False` 레시피를 `amis_rpa.py run`으로 돌리기 전에는 반드시 대상·부작용을 요약해 승인을 받으세요. 미들웨어 UI(`interact --mode choice`) 승인을 우선하며, `click`/`input`/`run` CLI도 `--approve` 없으면 `approval_required`(종료 코드 3)로 자동 차단합니다.
-   - **안전한 `--stdin` 입력**: 텍스트/파라미터 입력 시 PowerShell 따옴표 문제와 명령줄 인자 내 PHI 노출을 피하려면 `input --stdin --approve` 또는 `run --args-stdin`을 사용하세요.
-   - **허용 범위 확장**: 대화 중 사용자가 명시적으로 허용 범위를 넓힌 경우(예: *"이 화면 조회 버튼 클릭까지는 확인 없이 진행해도 돼"*, *"방금 만든 조회 레시피는 자동 실행 허용"*), 해당 대화에서 합의된 대상·동작 범위에 한해 추가 확인 없이 실행(`run --approve` 포함)하고, 범위 밖의 입력·저장·전송 동작은 다시 확인을 받으세요.
+2. **쓰기 동작만 사용자 승인 (코드 레벨 게이트)**
+   - **단일 통합 CLI 진입점 (`amis_rpa.py`)**: 에이전트는 `python "<skill_dir>/scripts/amis_rpa.py" <command>`를 사용하세요(`--help`로 전체 명령 확인).
+   - **승인 없이 실행**: 조회·탐색(`context`, `tree`, `find`, `read`, `table-read`, `table-query`, `popups`, `interact`, `inbox`, `locators`, `recipes` 등)과 데이터를 바꾸지 않는 조작입니다.
+     - 화면 열기/가져오기 `open-window`
+     - `조회`·`검색` 버튼과 이름 없는 버튼, `Action` 버튼 클릭
+     - 조회 조건 입력 `input`(텍스트, Enter, Tab, 방향키)
+     - `dropdown`, `table-click-row`(행 선택), 팝업 행/체크 선택
+     - **저장된 레시피 `run`**: 저장할 때 사용자가 확인한 동작이므로 실행에는 승인이 필요 없습니다(`--approve`는 무시).
+   - **승인 필요(`--approve` 없으면 `approval_required`, 종료 코드 3)**:
+     - 이름에 `저장`·`전송`·`삭제`·`확정`·`승인`·`완료`·`서명`·`등록`·`수정`·`반영`·`적용`·`접수`·`취소`·`보고`가 들어간 버튼(툴바 버튼 포함). 단 `조회`/`검색`이 함께 있으면(예: `접수조회`) 읽기로 봅니다. 저장·전송·삭제는 예외 없이 승인 대상입니다.
+     - 메시지 창(AMessageBox) 버튼 클릭(`--allow-message-box`)
+     - 단축키 입력(`--keys`의 Ctrl/Alt/Win 조합, F1~F12)
+   - 승인이 필요하면 대상·부작용을 요약해 미들웨어 UI(`interact --mode choice`)나 채팅으로 확인받은 뒤 `--approve`를 붙이세요. 차단 응답의 `recipe.name`/`matched`로 무엇이 걸렸는지 알 수 있습니다.
+   - **안전한 `--stdin` 입력**: PowerShell 따옴표 문제와 명령줄 인자 내 PHI 노출을 피하려면 `input --stdin` 또는 `run --args-stdin`을 사용하세요.
+   - **허용 범위 확장**: 대화 중 사용자가 쓰기 동작의 허용 범위를 넓힌 경우(예: *"이 화면 결과 저장까지는 확인 없이 진행해도 돼"*), 합의된 대상·동작 범위에 한해 추가 확인 없이 `--approve`로 실행하고, 범위 밖의 쓰기 동작은 다시 확인받으세요.
 3. **예상치 못한 `AMessageBox`·모호한 대상 즉시 중단**
    - `unexpected_message_box`, `ambiguous_target`, `access_denied` 오류가 발생하면 임의로 첫 후보를 고르거나 `확인` 버튼을 누르지 말고 즉시 중단해 사용자에게 보고하세요.
 
@@ -40,7 +49,7 @@ python "<skill_dir>/scripts/amis_rpa.py" context
 - **한 번에 반환되는 것**: `ready`/`blockers`, 열린 작업 창 `windows`(각 `active`), `active_screen_code`/`active_source`, `focused`(포커스 컨트롤의 타입·이름, 값 없음), `popups`/`pending_message_box`, 열린 화면에 맞는 `recipes`·`locators`, `inbox_count`, 우선순위 순 `next_steps`.
 - **`next_steps`를 위에서부터 따르세요**: blocker 해결 → `inbox pop` → 활성 화면 레시피 `recipes describe` → `tree --screen-code <활성 화면>`.
 - **"이 화면", "지금 화면", "여기" 요청은 `active_screen_code`가 대상입니다.** AMIS UI 스레드에서 직접 읽으므로 터미널이 포그라운드여도 정확합니다. `active_source`가 `none`/`unsupported`이고 창이 2개 이상이면 추측하지 말고 `interact --mode pick`으로 대상을 받으세요.
-- 맞는 레시피가 있으면 `recipes describe <name>`으로 계약·인자를 확인하고 `run <name> --arg key=val` 한 줄로 재사용하세요(`read_only=False`는 승인 후 `--approve`).
+- 맞는 레시피가 있으면 `recipes describe <name>`으로 계약·인자를 확인하고 `run <name> --arg key=val` 한 줄로 재사용하세요(저장된 레시피는 승인 없이 실행).
 - `inbox_count > 0`이거나 사용자가 채팅에 `[AMIS 캡처 ...]`를 붙여넣었으면 `inbox pop`으로 `요소1, 요소2...`의 `Selector` JSON·`pattern`·`note`를 먼저 읽어 반영하세요. 상세 규약은 [local-recipes.md](./references/local-recipes.md)와 [recipe-harness.md](./references/recipe-harness.md)를 따릅니다.
 - **blocker별 대응**:
   - `isolated_desktop`: 셸이 `exebox-...` 같은 샌드박스 격리 데스크톱에서 실행 중입니다. Windows 보안상 `WinSta0\Default`의 AMIS3 창이 보이지 않습니다(`amis_process_running: true`인데 `amis_running: false`). *"AMIS 창을 띄워 달라"*고 오진하지 말고, **샌드박스 밖 호스트 + 관리자 권한 환경**에서 실행하도록 안내하세요.
@@ -56,13 +65,13 @@ python "<skill_dir>/scripts/amis_rpa.py" context
   ```
   `tree`는 기본 `--compact` 한 줄 요약 + 표 하위 자동 생략(`prune_tables=true`, `table_summary`에 `is_amis_table`/`columns`/`row_count` 첨부, 기본 `max_depth 12`·`max_nodes 600`이 상한)으로 동작하며(AMIS 화면은 Pane이 5~6겹이라 조작 요소가 깊이 6~9에 있습니다. 표 하위를 생략하므로 깊이 12도 보통 3초 이내), 결과에 `depth_limited`/`hints`가 있으면 하위 패널 Ref를 대상으로 다시 조회하세요. `-i`/`--interactive`로 상호작용 요소와 AMIS 표만 추려 토큰을 최소화할 수 있습니다(전체 중첩 JSON이 필요하면 `--full`).
 - **스냅샷 한정 Ref (`@sXXXX:eN`)와 엄격한 `STALE_REF` 검증**:
-  - `tree`는 각 노드에 `@s1a2b3c4:e7` 형식의 스냅샷 Ref를 발급해 `read @s1a2b3c4:e7`, `table-query @s1a2b3c4:e3 --where "D=Y"`, `click @s1a2b3c4:e7 --approve`, `input @s1a2b3c4:e5 --stdin --approve`, `locators promote @s1a2b3c4:e7 --save SCREEN NAME`에서 바로 재사용할 수 있습니다.
+  - `tree`는 각 노드에 `@s1a2b3c4:e7` 형식의 스냅샷 Ref를 발급해 `read @s1a2b3c4:e7`, `table-query @s1a2b3c4:e3 --where "D=Y"`, `click @s1a2b3c4:e7`(쓰기 버튼이면 `--approve`), `input @s1a2b3c4:e5 --stdin`, `locators promote @s1a2b3c4:e7 --save SCREEN NAME`에서 바로 재사용할 수 있습니다.
   - 단발 `@e7`은 거부되며(`invalid_ref`, 종료 코드 2), 같은 스코프에 새 `tree`가 찍히거나 TTL(기본 300초)이 지나거나 실행 직전 라이브 컨트롤의 타입·이름이 달라지면 **`stale_ref`(종료 코드 4)** 로 차단됩니다. 새 `tree`를 다시 취득하세요.
 - **미들웨어 UI 호출 트리거 기준표 (채팅 대신 언제 툴바를 띄울지)**:
   | 상황 (트리거 조건) | 호출 모드 | 판단 기준 |
   | --- | --- | --- |
   | 후보 2개 이상 (`ambiguous_target`) | `interact --mode choice` | 표/버튼 후보가 2개 이상이면 색상별 테두리 + 버튼으로 즉시 질문 (임의 추측 금지) |
-  | 상태 변경 승인 필요 | `interact --mode choice` | 클릭·입력·저장·전송 실행 전 대상 테두리 + `[이번만 승인 / 이 화면 허용 / 거절]` |
+  | 쓰기 동작 승인 필요 | `interact --mode choice` | 저장·전송 등 쓰기 버튼·단축키·메시지 창 버튼 실행 전 대상 테두리 + `[이번만 승인 / 이 화면 허용 / 거절]` |
   | 지칭 불명확 / 1~2회 탐색 실패 | `interact --mode pick` | *"저 옆 칸"*, *"아래 표"* 등 명칭이 모호하거나 `tree`/`find` 1~2회 안에 유일 대상이 안 잡히면 더 헤매지 말고 즉시 `pick` |
   | 2단계 이상 팝업·화면 전환 흐름 | `interact --mode sequence` | 탭·드롭다운·팝업·조회 등 다단계 흐름이나 복합 조건은 `과정 전체 보여주기` + `추가 설명`으로 전달받기 |
   | 유일 특정 읽기 요청 / 허용 범위 내 | 미들웨어 없이 바로 실행 | 화면·표·열이 1개로 명확하면 즉시 `table-query` 또는 `read_screen_tables()` 실행 |

@@ -82,7 +82,7 @@
 | `target_not_found` | 1 | `TargetNotFoundError` | 기준 화면·경로·컨트롤 없음 |
 | `action_failed` | 1 | `ActionFailedError` | 패턴/동작/검증 실패 |
 | `timeout` | 1 | `TimeoutError` | 제한시간 초과 |
-| `approval_required` | 3 | `ApprovalRequiredError` | CLI `click`/`input` 또는 `read_only=False` 레시피를 `--approve` 없이 실행 시도 |
+| `approval_required` | 3 | `ApprovalRequiredError` | 쓰기 버튼(저장·전송 등) 클릭, 메시지 창 버튼, 단축키 입력을 `--approve` 없이 실행 시도 |
 | `stale_ref` | 4 | `StaleRefError` | `@sXXXX:eN` 스냅샷 만료/대체 또는 라이브 UI 타입·이름 불일치 (새 `tree` 필요) |
 | `emergency_stop` | — | `EmergencyStoppedError` | 플로팅 툴바 긴급중지로 중단 |
 
@@ -93,9 +93,13 @@
 - 읽기/탐색(`@sXXXX:eN` 지원):
   - `tree [--screen-code CODE | @ref] [-i|--interactive] [--compact|--full]` (기본 `--compact`, 자동 스냅샷 저장 및 `@sXXXX:eN` 발급; `@eN` 단축형은 `invalid_ref` 차단)
   - `status`, `windows`, `surfaces`, `find`, `read`, `table-read`, `table-query`, `popups`, `pick`, `highlight`, `highlight-clear`
-- 승인 게이트 단발 쓰기(`--approve` 필수, `--stdin` 안전 입력):
-  - `python amis_rpa.py click <@ref | selector> [--mode auto|...] --approve`
-  - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] --approve` (`--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존)
+- 단발 조작(쓰기만 `--approve`, `--stdin` 안전 입력). 성공 응답에 `approval: "not_required"|"approved"`가 붙습니다.
+  - `python amis_rpa.py open-window <SCREEN_CODE>`: 화면 열기/다른 마스크에서 가져오기(승인 불필요)
+  - `python amis_rpa.py click <@ref | selector> [--mode auto|...] [--toolbar-button NAME] [--approve]`: 실행 전 대상 이름을 확인해(Ref는 스냅샷, 그 밖에는 `read` 1회) `classify_action_name` 규칙으로 쓰기 버튼이면 차단합니다. `--allow-message-box`는 항상 승인이 필요합니다.
+  - `python amis_rpa.py input [<@ref | selector>] (--stdin | --text ...) [--keys Enter] [--approve]`: 텍스트·Enter·Tab·방향키는 승인 불필요, Ctrl/Alt/Win 조합과 F1~F12는 승인 필요(`classify_keys`). `--stdin`은 끝 개행 1개 자동 제거, `--keep-trailing-newline`으로 보존.
+  - `python amis_rpa.py dropdown <@ref | selector> --index N[,N]`: 드롭다운 항목 선택(승인 불필요)
+  - `python amis_rpa.py table-click-row <@ref | selector> --ordinal N --expected-stdin`: stdin의 `[{"column","value"}]`로 행을 검증한 뒤 클릭(승인 불필요)
+  - 쓰기 키워드: `amis_rpa.WRITE_KEYWORDS`(저장·전송·삭제·확정·승인·완료·서명·등록·수정·반영·적용·접수·취소·보고). 이름에 `조회`/`검색`이 있으면 저장·전송·삭제가 없는 한 읽기로 봅니다.
 - 미들웨어 협업: `bridge start|status|stop`, `interact`, `inbox list|pop|clear`, `stop`
   - `bridge start [--elevated|--no-elevate]`: 기본은 자동입니다. AMIS가 관리자 권한이고 호출자가 일반 권한이면 `ShellExecute runas`로 bridge를 관리자로 띄웁니다(UAC 1회, 최대 90초 대기, 거부 시 `elevation_cancelled`). 일반 권한 bridge가 떠 있으면 내리고 다시 띄웁니다. `bridge status`는 `elevated`와 `via`를 함께 보여 줍니다.
   - **관리자 bridge 중계(`POST /api/ctl`)**: 토큰 인증, body `{command, params, timeout_sec, stop_epoch}`. bridge가 상주 `amis_ctl serve` 1개로 실행해 원본 응답을 돌려줍니다. 허용 명령은 `status`, `windows`, `tree`, `find`, `read`, `click`, `input`, `dropdown`, `open-window`, `pick`, `popups`, `popup-check`, `popup-row`, `table-read`, `table-observe`, `table-click-row`, `highlight`, `highlight-clear`뿐이고, 실행 파일 경로는 bridge 시작 인자로만 정해집니다. 긴급중지 이전 `stop_epoch`의 요청은 `emergency_stop`으로 거부됩니다.
@@ -104,7 +108,7 @@
   - `python amis_rpa.py locators list [SCREEN]` / `show <SCREEN> <NAME>` / `promote @sXXXX:eN [--verify] [--save SCREEN NAME] [--note TEXT]`
   - `python amis_rpa.py recipes list [--screen-code CODE] [--read-only]`
   - `python amis_rpa.py recipes describe <NAME>` / `validate <NAME_OR_PATH> [--read-only|--write]`
-  - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--args-stdin] [--dry-run] [--approve]` (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
+  - `python amis_rpa.py run <NAME> [--arg KEY=VAL ...] [--args-stdin] [--dry-run]` (저장된 레시피는 승인된 동작으로 보고 바로 실행, `--approve`는 호환용으로 무시) (`def run(amis, ...)` 실행 후 `def post_check(amis, result, ...)` 존재 시 자동 검증)
 - 데스크톱 앱 호스트 & 기능 팩 (`.amispack.zip`):
   - `python amis_rpa.py app start|stop|status`
   - `python amis_rpa.py app install-shortcut [--name "AMIS Apps"] [--no-admin]`

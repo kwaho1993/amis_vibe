@@ -914,12 +914,13 @@ class AmisRpaTests(unittest.TestCase):
             side_effects="대상 행 상태 업데이트",
             param_specs={"count": {"type": "int"}},
         )
-        blocked = subprocess.run(
+        # Saved recipes count as user-approved actions: no --approve needed even when read_only=False.
+        no_flag = subprocess.run(
             [sys.executable, script, "run", "write_action", "--arg", "count=2", "--no-bridge", "--ctl", str(self.stub_path)],
             capture_output=True, text=True, encoding="utf-8", env=env,
         )
-        self.assertEqual(blocked.returncode, 3)
-        self.assertEqual(json.loads(blocked.stdout)["error"]["code"], "approval_required")
+        self.assertEqual(no_flag.returncode, 0, no_flag.stderr)
+        self.assertTrue(json.loads(no_flag.stdout)["verified"])
 
         approved = subprocess.run(
             [sys.executable, script, "run", "write_action", "--arg", "count=2", "--approve", "--no-bridge", "--ctl", str(self.stub_path)],
@@ -953,6 +954,20 @@ class AmisRpaTests(unittest.TestCase):
         )
         self.assertEqual(stdin_run.returncode, 0, stdin_run.stderr)
         self.assertTrue(json.loads(stdin_run.stdout)["verified"])
+
+    def test_write_action_classification(self) -> None:
+        cls = amis_rpa.classify_action_name
+        for name in ("저장", "결과전송", "확정취소", "등록", "조회 후 저장", "서명", "결과 보고"):
+            self.assertTrue(cls(name)["write"], name)
+        for name in ("조회", "접수조회", "보고서조회", "검색", "Action", "", "닫기", "출력"):
+            self.assertFalse(cls(name)["write"], name)
+        self.assertEqual(cls("조회 후 저장")["matched"], "저장")
+        keys = amis_rpa.classify_keys
+        self.assertFalse(keys(["Enter", "Tab", "Down", "Esc"])["write"])
+        self.assertFalse(keys(None)["write"])
+        self.assertEqual(keys(["Enter", "Ctrl+S"])["matched"], ["Ctrl+S"])
+        self.assertTrue(keys(["F12"])["write"])
+        self.assertTrue(keys(["alt+f"])["write"])
 
     def test_compact_tree_depth_hints_and_warnings(self) -> None:
         def pane(*children):
@@ -1053,19 +1068,40 @@ class AmisRpaTests(unittest.TestCase):
         self.assertEqual(drift_name.returncode, 4)
         self.assertEqual(json.loads(drift_name.stdout)["error"]["code"], "stale_ref")
 
-        # 6. CLI click/input --approve gate & --stdin safe input (no raw text leaked in error JSON)
-        blocked_click = _cli("click", btn_ref, "--ctl", str(self.stub_path))
-        self.assertEqual(blocked_click.returncode, 3)
-        self.assertEqual(json.loads(blocked_click.stdout)["error"]["code"], "approval_required")
+        # 6. Approval only for writes: '조회' runs as-is; write-named toolbar buttons, message boxes and shortcuts need --approve
+        read_click = _cli("click", btn_ref, "--ctl", str(self.stub_path))
+        self.assertEqual(read_click.returncode, 0, read_click.stderr)
+        self.assertEqual(json.loads(read_click.stdout)["approval"], "not_required")
+
+        save_click = _cli("click", btn_ref, "--mode", "toolbar", "--toolbar-button", "결과 저장", "--ctl", str(self.stub_path))
+        self.assertEqual(save_click.returncode, 3)
+        save_err = json.loads(save_click.stdout)
+        self.assertEqual(save_err["error"]["code"], "approval_required")
+        self.assertEqual(save_err["recipe"]["matched"], "저장")
+        self.assertEqual(save_err["recipe"]["reason"], "write_keyword")
+
+        box_click = _cli("click", btn_ref, "--allow-message-box", "--ctl", str(self.stub_path))
+        self.assertEqual(box_click.returncode, 3)
+        self.assertEqual(json.loads(box_click.stdout)["recipe"]["reason"], "message_box")
+
+        ow = _cli("open-window", "VSNAP01S", "--ctl", str(self.stub_path))
+        self.assertEqual(ow.returncode, 0, ow.stderr)
+        self.assertEqual(json.loads(ow.stdout)["data"]["echo"]["screen_code"], "VSNAP01S")
 
         ok_click = _cli("click", btn_ref, "--approve", "--ctl", str(self.stub_path))
         self.assertEqual(ok_click.returncode, 0, ok_click.stderr)
         self.assertTrue(json.loads(ok_click.stdout)["data"]["clicked"])
 
-        blocked_inp = _cli("input", edit_ref, "--stdin", "--ctl", str(self.stub_path), stdin_text="SECRET_PATIENT_VAL\n")
+        text_inp = _cli("input", edit_ref, "--stdin", "--ctl", str(self.stub_path), stdin_text="2026-12-09\n")
+        self.assertEqual(text_inp.returncode, 0, text_inp.stderr)
+        self.assertEqual(json.loads(text_inp.stdout)["approval"], "not_required")
+
+        blocked_inp = _cli("input", edit_ref, "--stdin", "--keys", "Ctrl+S", "--ctl", str(self.stub_path), stdin_text="SECRET_PATIENT_VAL\n")
         self.assertEqual(blocked_inp.returncode, 3)
         self.assertNotIn("SECRET_PATIENT_VAL", blocked_inp.stdout)
-        self.assertEqual(json.loads(blocked_inp.stdout)["recipe"]["text_length"], len("SECRET_PATIENT_VAL"))
+        blocked_info = json.loads(blocked_inp.stdout)["recipe"]
+        self.assertEqual(blocked_info["text_length"], len("SECRET_PATIENT_VAL"))
+        self.assertEqual(blocked_info["matched_keys"], ["Ctrl+S"])
 
         ok_inp = subprocess.run(
             [sys.executable, script, "input", edit_ref, "--stdin", "--approve", "--ctl", str(self.stub_path)],

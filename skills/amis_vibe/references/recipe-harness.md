@@ -41,10 +41,10 @@ def post_check(amis, result, specimen_no: str, filter_flag: str = "Y"):
      python "<skill_dir>/scripts/amis_rpa.py" recipes validate path/to/recipe.py --write
      ```
 4. **Phase 4 — Dry-Run·승인·사후 검증 (`run --dry-run` → `run`)**
-   - 실행 전 바인딩 인자와 승인 필요 여부를 먼저 확인합니다(민감 문자열/대량 JSON은 `--args-stdin` 권장):
+   - 실행 전 바인딩 인자를 먼저 확인합니다(민감 문자열/대량 JSON은 `--args-stdin` 권장):
      ```bash
      python "<skill_dir>/scripts/amis_rpa.py" run <name> --dry-run
      ```
-   - `read_only=False` 레시피는 `--approve` 없이 호출하면 코드 레벨 게이트(`approval_required`, 종료 코드 `3`)가 실행을 차단합니다. 반드시 사용자에게 `description`·`side_effects`·인자를 승인받은 뒤 `--approve`를 붙여 실행하고 응답의 `verified: true`를 확인하세요.
+   - 상태 변경 레시피는 저장 전에 사용자에게 `description`·`side_effects`·인자를 확인받습니다. 저장된 레시피는 승인된 동작이므로 `run`에 `--approve`가 필요 없습니다. 실행 후 응답의 `verified: true`를 확인하세요.
 5. **Phase 5 — 자산화 (`save_recipe` + `recipes describe`)**
    - 검증을 통과하면 `param_specs`(타입/설명) 및 `side_effects`와 함께 저장해, 다음 세션에서 `recipes describe <name>`만 보고 1줄 명령으로 재실행할 수 있게 합니다.

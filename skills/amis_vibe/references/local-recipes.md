@@ -27,7 +27,7 @@
 
 ## 3. 도메인 레시피 계약 (`def run` / `def post_check`) & 실행 게이트
 - 저장하는 재사용 레시피는 `def run(amis, **params)` 및(상태 변경 시 권장) `def post_check(amis, result, **params)` 계약을 따르면 `amis_rpa.py run <name>`으로 바로 실행할 수 있습니다(상세 SOP: [recipe-harness.md](./recipe-harness.md)).
-- `read_only=False` 레시피는 `amis_rpa.py run` 실행 시 `--approve` 플래그가 없으면 `ApprovalRequiredError`(종료 코드 3)로 차단됩니다.
+- 상태 변경 레시피는 **저장할 때** 사용자 확인을 받습니다. 저장된 레시피는 사용자가 승인한 동작으로 보고 `amis_rpa.py run`에 `--approve` 없이 실행합니다.
 
 ## 4. PHI 파라미터화 필수 규칙
 - 재사용 레시피에는 **환자 등록번호, 주민등록번호, 이름, 특정 일자 등 개인정보/식별자를 절대 하드코딩하지 마세요.**

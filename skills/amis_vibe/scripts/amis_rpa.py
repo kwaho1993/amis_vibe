@@ -176,6 +176,42 @@ _ERROR_MAP = {
 }
 
 
+# ---- Write-action classification (approval gate) ----
+# Only actions that persist or send data need user approval: buttons whose name contains one of
+# these words, shortcut keys, and buttons inside an AMessageBox. Everything else (조회, open-window,
+# selection, text entry) runs without approval.
+CORE_WRITE_KEYWORDS: Tuple[str, ...] = ("저장", "전송", "삭제")
+WRITE_KEYWORDS: Tuple[str, ...] = CORE_WRITE_KEYWORDS + (
+    "확정", "승인", "완료", "서명",
+    "등록", "수정", "반영", "적용",
+    "접수", "취소", "보고",
+)
+READ_EXEMPT_KEYWORDS: Tuple[str, ...] = ("조회", "검색")
+_MODIFIER_KEYS = frozenset({"ctrl", "control", "alt", "win", "lwin", "rwin", "meta"})
+
+
+def classify_action_name(name: Any) -> Dict[str, Any]:
+    """{'write': bool, 'matched': keyword}. '조회'/'검색' names are reads unless they hold a core write word."""
+    text = re.sub(r"\s+", "", str(name or ""))
+    core = next((k for k in CORE_WRITE_KEYWORDS if k in text), "")
+    if core:
+        return {"write": True, "matched": core}
+    if any(k in text for k in READ_EXEMPT_KEYWORDS):
+        return {"write": False, "matched": ""}
+    hit = next((k for k in WRITE_KEYWORDS if k in text), "")
+    return {"write": bool(hit), "matched": hit}
+
+
+def classify_keys(keys: Optional[Sequence[str]]) -> Dict[str, Any]:
+    """Ctrl/Alt/Win combinations and F-keys can trigger save shortcuts, so they count as writes."""
+    matched: List[str] = []
+    for key in keys or []:
+        parts = [p.strip().lower() for p in str(key).split("+") if p.strip()]
+        if any(p in _MODIFIER_KEYS or re.fullmatch(r"f\d{1,2}", p) for p in parts):
+            matched.append(str(key))
+    return {"write": bool(matched), "matched": matched}
+
+
 def _raise_for_error(command: str, err: Mapping[str, Any]) -> None:
     code = str(err.get("code", "action_failed"))
     message = str(err.get("message", "Unknown AMIS error"))
@@ -1932,6 +1968,23 @@ class AmisSession:
     def open_window(self, screen_code: str, *, timeout_ms: int = 15000) -> Dict[str, Any]:
         return self.request("open-window", {"screen_code": screen_code, "timeout_ms": timeout_ms})["data"]
 
+    def describe_click_target(
+        self,
+        selector: Union[str, Locator, Mapping[str, Any]],
+        *,
+        toolbar_button: str = "",
+    ) -> Dict[str, Any]:
+        """Name/type of what a click would hit, classified by `classify_action_name` (no click)."""
+        if toolbar_button:
+            name, ctype, source = toolbar_button, "ToolbarButton", "toolbar_button"
+        elif is_ref_like(selector):
+            _, entry = SnapshotStore().lookup_ref(str(selector), command="click")
+            name, ctype, source = str(entry.get("name", "")), str(entry.get("control_type", "")), "snapshot"
+        else:
+            data = self.read(selector, prop="name", timeout_ms=3000)
+            name, ctype, source = str(data.get("name", "")), "", "live"
+        return {"name": name, "control_type": ctype, "source": source, **classify_action_name(name)}
+
     def click(
         self,
         selector: Union[str, Locator, Mapping[str, Any]],
@@ -2734,7 +2787,7 @@ class RecipeStore:
         required = list(meta.get("required_params") if "required_params" in meta else report["required_params"])
         arg_sample = " ".join(f"--arg {p}=<{p}>" for p in required[:2])
         read_only = bool(meta.get("read_only", True))
-        example = f"python amis_rpa.py run {name}" + (f" {arg_sample}" if arg_sample else "") + ("" if read_only else " --approve")
+        example = f"python amis_rpa.py run {name}" + (f" {arg_sample}" if arg_sample else "")
         return {
             "name": name,
             "file": path.name,
@@ -2807,16 +2860,9 @@ class RecipeStore:
                 "recipe": desc,
                 "bound_params": bound,
                 "missing_params": missing,
-                "requires_approval": not desc["read_only"],
+                "requires_approval": False,
             }
-
-        if not desc["read_only"] and not approve:
-            raise ApprovalRequiredError(
-                f"상태 변경 레시피('{name}')는 사용자 승인 후 --approve 플래그로 실행해야 합니다.",
-                code="approval_required",
-                command="run",
-                recipe_info=desc,
-            )
+        # Saved recipes are actions the user already approved; `approve` is kept for compatibility.
 
         if missing:
             raise ProtocolError(

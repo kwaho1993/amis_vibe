@@ -165,8 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  2) amis_rpa.py tree --screen-code ACTIVE [-i]         # 활성 화면 compact 스냅샷 + @sXXXX:eN 발급\n"
         "  3) amis_rpa.py table-query @sXXXX:e3 --where \"D=Y\"    # Ref 또는 --screen-code 로 표 조회\n"
         "  4) amis_rpa.py locators promote @sXXXX:e5 --save S N  # 검증된 Ref를 영구 Locator로 승격\n"
-        "  5) amis_rpa.py click @sXXXX:e5 --approve              # 승인 게이트가 적용된 단발 클릭/입력(--stdin)\n"
-        "  6) amis_rpa.py run <recipe> [--arg k=v] [--args-stdin] [--dry-run] [--approve]\n"
+        "  5) amis_rpa.py open-window CODE / click @sXXXX:e5    # 조회·선택은 바로 실행, 저장·전송 등 쓰기 버튼만 --approve\n"
+        "  6) amis_rpa.py run <recipe> [--arg k=v] [--args-stdin] [--dry-run]\n"
     )
     parser = argparse.ArgumentParser(
         prog="amis_rpa.py",
@@ -251,7 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tq.add_argument("--format", dest="fmt", default="json", choices=["json", "csv", "markdown"])
 
     # 8b. click (approval-gated)
-    p_clk = sub.add_parser("click", help="단일 컨트롤 클릭 (--approve 필수)")
+    p_clk = sub.add_parser("click", help="단일 컨트롤 클릭 (저장·전송 등 쓰기 버튼·메시지 창 버튼만 --approve 필요)")
     _add_selector_opts(p_clk)
     _add_ctl_opt(p_clk)
     p_clk.add_argument(
@@ -265,10 +265,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_clk.add_argument("--toolbar-button", default="", help="mode=toolbar 시 툴바 버튼 이름")
     p_clk.add_argument("--timeout-ms", type=int, default=15000)
     p_clk.add_argument("--allow-message-box", action="store_true")
-    p_clk.add_argument("--approve", action="store_true", help="AMIS UI 상태 변경 실행 승인")
+    p_clk.add_argument("--approve", action="store_true", help="쓰기 동작(저장·전송 등) 실행 승인")
+
+    # 8b-2. selection/opening actions (no approval: they do not write data)
+    p_ow = sub.add_parser("open-window", help="화면코드로 AMIS 작업 창 열기/가져오기 (승인 불필요)")
+    _add_ctl_opt(p_ow)
+    p_ow.add_argument("screen_code", help="화면코드 (예: VSPSEEB039S)")
+    p_ow.add_argument("--timeout-ms", type=int, default=15000)
+
+    p_dd = sub.add_parser("dropdown", help="드롭다운 항목 선택 (승인 불필요)")
+    _add_selector_opts(p_dd)
+    _add_ctl_opt(p_dd)
+    p_dd.add_argument("--index", required=True, help="선택할 0 기반 항목 인덱스 (쉼표 구분 가능)")
+    p_dd.add_argument("--timeout-ms", type=int, default=100000)
+
+    p_tcr = sub.add_parser("table-click-row", help="표 행 선택 (기대 열 값 검증 후 클릭, 승인 불필요)")
+    _add_selector_opts(p_tcr)
+    _add_ctl_opt(p_tcr)
+    p_tcr.add_argument("--ordinal", type=int, required=True, help="table-read/table-query의 행 ordinal")
+    p_tcr.add_argument("--expected-stdin", action="store_true", required=True,
+                       help='표준입력의 JSON 배열 [{"column": "열", "value": "값"}] (값이 argv에 남지 않게)')
 
     # 8c. input (approval-gated + --stdin)
-    p_inp = sub.add_parser("input", help="텍스트/키 입력 (--stdin 안전 입력 지원, --approve 필수)")
+    p_inp = sub.add_parser("input", help="텍스트/키 입력 (--stdin 지원, Ctrl/Alt/F키 단축키만 --approve 필요)")
     _add_selector_opts(p_inp)
     _add_ctl_opt(p_inp)
     inp_src = p_inp.add_mutually_exclusive_group()
@@ -281,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inp.add_argument("--key-delay-ms", type=int, default=30)
     p_inp.add_argument("--timeout-ms", type=int, default=15000)
     p_inp.add_argument("--allow-message-box", action="store_true")
-    p_inp.add_argument("--approve", action="store_true", help="AMIS UI 상태 변경 실행 승인")
+    p_inp.add_argument("--approve", action="store_true", help="단축키(Ctrl/Alt/Win/F키)·메시지 창 입력 승인")
 
     # 9. popups
     p_pop = sub.add_parser("popups", help="소유 WinForms 드롭다운/체크/표 팝업 창 조회")
@@ -377,8 +396,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--args-json", default="", help="JSON 객체로 레시피 인자 전달")
     p_run.add_argument("--args-file", default="", help="JSON 파일에서 레시피 인자 읽기")
     p_run.add_argument("--args-stdin", action="store_true", help="표준입력(stdin)에서 JSON 인자 객체 읽기")
-    p_run.add_argument("--dry-run", action="store_true", help="실행하지 않고 인자 바인딩·승인 필요 여부만 검증")
-    p_run.add_argument("--approve", action="store_true", help="read_only=False 상태 변경 레시피 실행 승인")
+    p_run.add_argument("--dry-run", action="store_true", help="실행하지 않고 인자 바인딩만 검증")
+    p_run.add_argument("--approve", action="store_true", help="(호환용, 무시됨) 저장된 레시피는 승인된 동작으로 실행")
     p_run.add_argument("--no-bridge", action="store_true", help="미들웨어 브릿지 등록 비활성화")
 
     # 20. app (AMIS Apps desktop WebView host & .amispack.zip bundler)
@@ -529,19 +548,26 @@ def main(argv: Sequence[str]) -> int:
             return 0
         if cmd == "click":
             target = _resolve_target_arg(args, store)
-            if not args.approve:
-                raise amis_rpa.ApprovalRequiredError(
-                    "CLI click은 AMIS UI 상태를 변경합니다. 사용자에게 대상/부작용을 확인받은 뒤 --approve를 추가하세요.",
-                    code="approval_required",
-                    command="click",
-                    recipe_info={
-                        "action": "click",
-                        "target": _describe_target_safe(target),
-                        "mode": args.mode,
-                        "toolbar_button": args.toolbar_button or "",
-                    },
-                )
             with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                if not args.approve:
+                    info = amis.describe_click_target(target, toolbar_button=args.toolbar_button)
+                    reason = "message_box" if args.allow_message_box else ("write_keyword" if info["write"] else "")
+                    if reason:
+                        what = "메시지 창 버튼" if reason == "message_box" else f"쓰기 버튼('{info['matched']}' 포함)"
+                        raise amis_rpa.ApprovalRequiredError(
+                            f"{what} 클릭은 데이터를 저장·전송할 수 있습니다. 사용자에게 대상/부작용을 확인받은 뒤 --approve를 추가하세요.",
+                            code="approval_required",
+                            command="click",
+                            recipe_info={
+                                "action": "click",
+                                "target": _describe_target_safe(target),
+                                "mode": args.mode,
+                                "toolbar_button": args.toolbar_button or "",
+                                "name": info["name"],
+                                "matched": info["matched"],
+                                "reason": reason,
+                            },
+                        )
                 res = amis.click(
                     target,
                     mode=args.mode,
@@ -549,6 +575,31 @@ def main(argv: Sequence[str]) -> int:
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
                 )
+            _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
+            return 0
+        if cmd == "open-window":
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                res = amis.open_window(args.screen_code, timeout_ms=args.timeout_ms)
+            _print_json({"ok": True, "data": res})
+            return 0
+        if cmd == "dropdown":
+            target = _resolve_target_arg(args, store)
+            idx = [int(x) for x in str(args.index).split(",") if x.strip()]
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                res = amis.dropdown(target, idx, timeout_ms=args.timeout_ms)
+            _print_json({"ok": True, "data": res})
+            return 0
+        if cmd == "table-click-row":
+            target = _resolve_target_arg(args, store, default_depth_type="TableControl")
+            expected = json.loads(sys.stdin.read() or "[]")
+            if not isinstance(expected, list) or not expected:
+                raise amis_rpa.ProtocolError(
+                    "table-click-row --expected-stdin에는 [{\"column\": ..., \"value\": ...}] 배열이 필요합니다.",
+                    code="usage",
+                    command="table-click-row",
+                )
+            with amis_rpa.AmisSession(ctl, use_bridge=False) as amis:
+                res = amis.table_click_row(target, args.ordinal, expected)
             _print_json({"ok": True, "data": res})
             return 0
         if cmd == "input":
@@ -569,9 +620,10 @@ def main(argv: Sequence[str]) -> int:
                     code="usage",
                     command="input",
                 )
-            if not args.approve:
+            key_cls = amis_rpa.classify_keys(keys_list)
+            if not args.approve and (key_cls["write"] or args.allow_message_box):
                 raise amis_rpa.ApprovalRequiredError(
-                    "CLI input은 AMIS UI에 텍스트/키를 입력합니다. 사용자에게 대상/부작용을 확인받은 뒤 --approve를 추가하세요.",
+                    "단축키(Ctrl/Alt/Win/F키)나 메시지 창 입력은 저장·전송을 일으킬 수 있습니다. 사용자에게 확인받은 뒤 --approve를 추가하세요.",
                     code="approval_required",
                     command="input",
                     recipe_info={
@@ -580,6 +632,7 @@ def main(argv: Sequence[str]) -> int:
                         "has_text": text_val is not None,
                         "text_length": len(text_val) if text_val is not None else 0,
                         "keys": keys_list or [],
+                        "matched_keys": key_cls["matched"],
                         "replace": not args.append,
                     },
                 )
@@ -594,7 +647,7 @@ def main(argv: Sequence[str]) -> int:
                     timeout_ms=args.timeout_ms,
                     allow_message_box=args.allow_message_box,
                 )
-            _print_json({"ok": True, "data": res})
+            _print_json({"ok": True, "approval": "approved" if args.approve else "not_required", "data": res})
             return 0
         if cmd == "popups":
             _print_json({
