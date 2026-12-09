@@ -863,6 +863,20 @@ def _build_node_selectors(
     return exact_sel, dict(exact_sel), "direct_path"
 
 
+def _tree_data_with_warnings(res: Mapping[str, Any]) -> Any:
+    """`tree` payload with the response warnings (e.g. max_depth clamped to 12) kept alongside it."""
+    data = res.get("data")
+    if isinstance(data, dict) and res.get("warnings"):
+        data.setdefault("warnings", list(res.get("warnings") or []))
+    return data
+
+
+def _deepest_depth(node: Any, depth: int = 0) -> int:
+    if not isinstance(node, Mapping):
+        return -1
+    return max([depth] + [_deepest_depth(ch, depth + 1) for ch in node.get("children", []) or []])
+
+
 def format_compact_tree(tree_data: Mapping[str, Any], *, interactive: bool = False) -> Dict[str, Any]:
     """Format an annotated `tree` payload into ultra-compact single-line ref entries."""
     root = tree_data.get("root")
@@ -924,6 +938,16 @@ def format_compact_tree(tree_data: Mapping[str, Any], *, interactive: bool = Fal
             _walk(ch, depth + 1)
 
     _walk(root, 0)
+    max_depth = tree_data.get("max_depth")
+    depth_limited = isinstance(max_depth, (int, float)) and _deepest_depth(root) >= int(max_depth)
+    hints: List[str] = []
+    if depth_limited:
+        if int(max_depth) < 12:
+            hints.append(f"깊이 {int(max_depth)} 제한에 도달했습니다. 더 깊은 요소가 있을 수 있으니 --max-depth를 올리세요(최대 12).")
+        else:
+            hints.append("최대 깊이 12에 도달했습니다. 더 깊은 요소는 하위 패널의 path/Ref를 대상으로 tree를 다시 실행하세요.")
+    if tree_data.get("truncated"):
+        hints.append("노드 수 제한으로 잘렸습니다. --max-nodes를 올리거나(최대 600) 하위 패널을 대상으로 다시 실행하세요.")
     return {
         "snapshot_id": str(tree_data.get("snapshot_id", "")),
         "scope_key": str(tree_data.get("scope_key", "")),
@@ -932,8 +956,12 @@ def format_compact_tree(tree_data: Mapping[str, Any], *, interactive: bool = Fal
         "total_visited": int(tree_data.get("visited", len(lines))),
         "tables_pruned": int(tree_data.get("tables_pruned", 0)),
         "truncated": bool(tree_data.get("truncated", False)),
+        "max_depth": max_depth,
+        "depth_limited": bool(depth_limited),
         "lines": lines,
         "tables": tables,
+        "hints": hints,
+        "warnings": list(tree_data.get("warnings", []) or []),
     }
 
 
@@ -1609,15 +1637,15 @@ class AmisSession:
         selector: Union[str, Locator, Mapping[str, Any]],
         *,
         tree_kind: str = "uia",
-        max_depth: int = 3,
-        max_nodes: int = 200,
+        max_depth: int = 12,
+        max_nodes: int = 600,
         prune_tables: bool = True,
         save_snapshot: bool = True,
         snapshot_store: Optional[SnapshotStore] = None,
         raw: Optional[bool] = None,
     ) -> Dict[str, Any]:
         resolved_sel = self._resolve_target(selector, command="tree")
-        data = self.request(
+        res = self.request(
             "tree",
             {
                 "selector": resolved_sel,
@@ -1627,7 +1655,8 @@ class AmisSession:
                 "prune_tables": prune_tables,
             },
             raw=raw,
-        )["data"]
+        )
+        data = _tree_data_with_warnings(res)
         if save_snapshot and isinstance(data, dict) and isinstance(data.get("root"), dict):
             (snapshot_store or SnapshotStore()).save_from_tree(data, resolved_sel, tree_kind=tree_kind)
         return data
@@ -2198,8 +2227,8 @@ def tree(
     selector: Union[str, Locator, Mapping[str, Any]],
     *,
     tree_kind: str = "uia",
-    max_depth: int = 3,
-    max_nodes: int = 200,
+    max_depth: int = 12,
+    max_nodes: int = 600,
     prune_tables: bool = True,
     save_snapshot: bool = True,
     snapshot_store: Optional[SnapshotStore] = None,
@@ -2219,7 +2248,7 @@ def tree(
                 raw=raw_values,
             )
     sel = _coerce_selector(selector)
-    data = run_once(
+    res = run_once(
         "tree",
         {
             "selector": sel,
@@ -2230,7 +2259,8 @@ def tree(
         },
         ctl=ctl,
         raw_values=raw_values,
-    )["data"]
+    )
+    data = _tree_data_with_warnings(res)
     if save_snapshot and isinstance(data, dict) and isinstance(data.get("root"), dict):
         (snapshot_store or SnapshotStore()).save_from_tree(data, sel, tree_kind=tree_kind)
     return data

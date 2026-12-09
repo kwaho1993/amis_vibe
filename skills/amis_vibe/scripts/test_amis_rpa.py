@@ -954,6 +954,32 @@ class AmisRpaTests(unittest.TestCase):
         self.assertEqual(stdin_run.returncode, 0, stdin_run.stderr)
         self.assertTrue(json.loads(stdin_run.stdout)["verified"])
 
+    def test_compact_tree_depth_hints_and_warnings(self) -> None:
+        def pane(*children):
+            return {"control_type": "Pane", "name": "", "children": list(children)}
+
+        # Only containers down to the depth limit: -i shows nothing, so say why.
+        shallow = {"max_depth": 3, "root": pane(pane(pane(pane())))}
+        out = amis_rpa.format_compact_tree(shallow, interactive=True)
+        self.assertEqual(out["node_count"], 0)
+        self.assertTrue(out["depth_limited"])
+        self.assertIn("--max-depth", out["hints"][0])
+
+        # Clamp warning from amis_ctl survives into the compact output; no hint when not at the limit.
+        res = {"ok": True, "warnings": ["max_depth 상한은 12입니다."], "data": {
+            "max_depth": 12, "root": pane({"control_type": "Button", "name": "조회", "children": []}),
+        }}
+        data = amis_rpa._tree_data_with_warnings(res)
+        out2 = amis_rpa.format_compact_tree(data, interactive=True)
+        self.assertEqual(out2["node_count"], 1)
+        self.assertFalse(out2["depth_limited"])
+        self.assertEqual(out2["hints"], [])
+        self.assertEqual(out2["warnings"], ["max_depth 상한은 12입니다."])
+
+        # CLI and Python defaults are the deep scan.
+        self.assertEqual(amis_rpa.AmisSession.tree.__kwdefaults__["max_depth"], 12)
+        self.assertEqual(amis_rpa.tree.__kwdefaults__["max_nodes"], 600)
+
     def test_compact_tree_refs_promote_and_stale_ref(self) -> None:
         script = str(Path(__file__).resolve().parent / "amis_rpa.py")
         local_dir = Path(self.tmp.name) / "local_refs"

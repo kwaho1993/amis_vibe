@@ -52,9 +52,9 @@ python "<skill_dir>/scripts/amis_rpa.py" context
 ### Step 2: 구조 탐색(`tree` 컴팩트 + `@ref`) 및 플로팅 미들웨어 UI 협업 (`interact` / `pick` / `highlight`)
 - **컴팩트 스냅샷 & 임시 Ref (`tree`, 기본 `--compact`, 표 하위 자동 생략)**:
   ```bash
-  python "<skill_dir>/scripts/amis_rpa.py" tree --screen-code VSPSSLR200S -i --max-depth 12 --max-nodes 600
+  python "<skill_dir>/scripts/amis_rpa.py" tree --screen-code VSPSSLR200S -i
   ```
-  `tree`는 기본 `--compact` 한 줄 요약 + 표 하위 자동 생략(`prune_tables=true`, `table_summary`에 `is_amis_table`/`columns`/`row_count` 첨부, `max_depth <= 12`, `max_nodes <= 600`)으로 동작하며, `-i`/`--interactive`로 상호작용 요소와 AMIS 표만 추려 토큰을 최소화할 수 있습니다(전체 중첩 JSON이 필요하면 `--full`).
+  `tree`는 기본 `--compact` 한 줄 요약 + 표 하위 자동 생략(`prune_tables=true`, `table_summary`에 `is_amis_table`/`columns`/`row_count` 첨부, 기본 `max_depth 12`·`max_nodes 600`이 상한)으로 동작하며(AMIS 화면은 Pane이 5~6겹이라 조작 요소가 깊이 6~9에 있습니다. 표 하위를 생략하므로 깊이 12도 보통 3초 이내), 결과에 `depth_limited`/`hints`가 있으면 하위 패널 Ref를 대상으로 다시 조회하세요. `-i`/`--interactive`로 상호작용 요소와 AMIS 표만 추려 토큰을 최소화할 수 있습니다(전체 중첩 JSON이 필요하면 `--full`).
 - **스냅샷 한정 Ref (`@sXXXX:eN`)와 엄격한 `STALE_REF` 검증**:
   - `tree`는 각 노드에 `@s1a2b3c4:e7` 형식의 스냅샷 Ref를 발급해 `read @s1a2b3c4:e7`, `table-query @s1a2b3c4:e3 --where "D=Y"`, `click @s1a2b3c4:e7 --approve`, `input @s1a2b3c4:e5 --stdin --approve`, `locators promote @s1a2b3c4:e7 --save SCREEN NAME`에서 바로 재사용할 수 있습니다.
   - 단발 `@e7`은 거부되며(`invalid_ref`, 종료 코드 2), 같은 스코프에 새 `tree`가 찍히거나 TTL(기본 300초)이 지나거나 실행 직전 라이브 컨트롤의 타입·이름이 달라지면 **`stale_ref`(종료 코드 4)** 로 차단됩니다. 새 `tree`를 다시 취득하세요.

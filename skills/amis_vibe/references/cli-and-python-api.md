@@ -40,7 +40,7 @@
 | --- | --- | --- |
 | `status` | — | `self_elevated`, `desktop`, `desktop_is_default`, `amis_process_running`, `amis_running`, `amis_elevated`, `uipi_ok`, `pending_message_box`(`null` 가능), `amis_hwnd`, `amis_title` |
 | `windows` | — | 작업 창 `WindowControl` 목록 (`name`, `screen_code`, `path`, `enabled`, `offscreen`, `visible`, `hwnd`, `active`) + `active_screen_code`, `active_name`, `active_source` (`focus`\|`mdi`\|`zorder`\|`none`), `focused` (`control_type`, `name`, `screen_code`; 값 없음, Edit/DataItem/Document 이름은 마스킹, 없으면 `null`). 활성 창은 AMIS UI 스레드 상태(`GetGUIThreadInfo` → MDI 활성 자식 → z-order)로 판정하므로 터미널이 포그라운드여도 정확합니다. |
-| `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12), `max_nodes` (1..600), `prune_tables` (true) | 중첩 트리 (`Table` 하위 생략 시 `table_pruned`, `pattern`, `table_summary` 첨부) + `tables_pruned`, `visited`, `truncated` |
+| `tree` | `selector`, `tree` (`uia`\|`msaa`), `max_depth` (1..12, Python/CLI 기본 12), `max_nodes` (1..600, 기본 600), `prune_tables` (true) | 중첩 트리 (`Table` 하위 생략 시 `table_pruned`, `pattern`, `table_summary` 첨부) + `tables_pruned`, `visited`, `truncated` |
 | `find` | `selector` (`steps` 필수), `limit` | `total_count`, `truncated`, `stages`, `samples` (각 샘플에 `pattern` 판정 첨부) |
 | `read` | `selector`, `property` (`name`\|`value`\|`both`), `timeout_ms` | `name`, `has_value`, `value` |
 | `table-read` | `selector` (`TableControl`), `timeout_ms`, `max_rows`, `columns`, `unredact_columns` | `columns`, `all_columns`, `unredacted_columns`, `row_count`, `truncated`, `rows: [{ordinal, cells}]` (PHI 열·주민번호 패턴은 `unredact_columns`에서도 자동 차단) |
