@@ -2547,14 +2547,18 @@ class AmisSession:
         items: Sequence[Mapping[str, Any]],
         *,
         duration_ms: int = 60000,
+        style: str = "fill",
     ) -> Dict[str, Any]:
+        """Highlight controls. style "fill" (default): translucent filled boxes, short label heads
+        ("1 · 빨강" -> "1") as an always-on badge, border + full label only while the mouse hovers
+        a box. style "frame": the old always-on border + label."""
         encoded: List[Dict[str, Any]] = []
         for item in items:
             d = dict(item)
             if "selector" in d:
                 d["selector"] = _coerce_selector(d["selector"])
             encoded.append(d)
-        return self.request("highlight", {"items": encoded, "duration_ms": duration_ms})["data"]
+        return self.request("highlight", {"items": encoded, "duration_ms": duration_ms, "style": style})["data"]
 
     def highlight_clear(self) -> Dict[str, Any]:
         return self.request("highlight-clear", {})["data"]
@@ -2959,6 +2963,7 @@ def highlight(
     items: Sequence[Mapping[str, Any]],
     *,
     duration_ms: int = 60000,
+    style: str = "fill",
     ctl: Any = None,
 ) -> Dict[str, Any]:
     encoded: List[Dict[str, Any]] = []
@@ -2967,7 +2972,7 @@ def highlight(
         if "selector" in d:
             d["selector"] = _coerce_selector(d["selector"])
         encoded.append(d)
-    return run_once("highlight", {"items": encoded, "duration_ms": duration_ms}, ctl=ctl)["data"]
+    return run_once("highlight", {"items": encoded, "duration_ms": duration_ms, "style": style}, ctl=ctl)["data"]
 
 
 def highlight_clear(*, ctl: Any = None) -> Dict[str, Any]:

@@ -47,7 +47,7 @@
 | `table-observe` | `selector` (`TableControl`), `flags` (`row_count`\|`first_row`\|`row_exists`) | `rows`, `first_exists`, `first_value` |
 | `popups` | `screen_code` / `window_name`, `max_depth`, `max_nodes` (1..600), `prune_tables` (true) | `open`, `hwnd`, `confirm_button`, `tree` |
 | `pick` | `multi` (false), `max_count` (20), `timeout_ms` (120000), `prompt` | 클릭 차단 + 우하단 `녹화중` 토스트 후 캡처된 `selector`, `control_type`, `name`, `value`, `bounds`, `pattern` (`items` 배열) |
-| `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000) | 클릭 통과 색상 테두리 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환) |
+| `highlight` | `items: [{selector\|bounds, color?, label?}]`, `duration_ms` (60000), `style` (`fill`) | 클릭 통과 오버레이 표시 후 즉시 반환 (`red`/`blue`/`green`/`orange`/`purple` 기본 순환). `fill`(기본): 반투명 채우기 + 이름표 앞부분이 3글자 이하면(`"1 · 빨강"` → `1`) 상자 안 왼쪽 위 배지로 항상 표시, 마우스를 올린 상자(겹치면 가장 작은 상자)만 테두리·전체 이름표. `frame`: 예전처럼 모든 상자에 테두리·이름표 |
 | `highlight-clear` | — | 활성 `highlight` 오버레이 창 즉시 닫기 (`cleared`) |
 | `record-stream` | `--mode block\|passthrough`, `--capture-keys`, `--ignore-hwnd <N>` | 미들웨어 툴바용 JSONL 연속 클릭·마스킹 키 스트림 (`stdin`으로 `set_mode`/`set_ignore_hwnd`/`stop`) |
 

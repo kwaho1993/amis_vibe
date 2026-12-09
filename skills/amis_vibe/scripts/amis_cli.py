@@ -388,6 +388,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hl.add_argument("--input-file", default="")
     p_hl.add_argument("--json", dest="raw_json", default="")
     p_hl.add_argument("--duration-ms", type=int, default=60000)
+    p_hl.add_argument("--style", choices=["fill", "frame"], default="",
+                      help="fill(기본): 반투명 채우기 + 짧은 번호 배지, 마우스를 올린 상자만 테두리·이름표 / frame: 예전 테두리·이름표")
 
     # 12. highlight-clear
     p_hlc = sub.add_parser("highlight-clear", help="표시 중인 색상 테두리 오버레이 모두 닫기")
@@ -760,7 +762,7 @@ def main(argv: Sequence[str]) -> int:
                 raise amis_rpa.ProtocolError("highlight requires --json or --input-file with items", code="usage", command="highlight")
             _print_json({
                 "ok": True,
-                "data": amis_rpa.highlight(items, duration_ms=int(payload.get("duration_ms", args.duration_ms)), ctl=ctl),
+                "data": amis_rpa.highlight(items, duration_ms=int(payload.get("duration_ms", args.duration_ms)), style=args.style or str(payload.get("style", "fill")), ctl=ctl),
             })
             return 0
         if cmd == "highlight-clear":
